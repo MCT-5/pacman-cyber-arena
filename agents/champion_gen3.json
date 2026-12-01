@@ -1,0 +1,559 @@
+{
+  "tree_id": "speculator_gen3",
+  "generation": 3,
+  "profile": "SPECULATOR",
+  "root": {
+    "node_id": 0,
+    "is_leaf": false,
+    "majority_class": "HUNT_POWER",
+    "prediction": null,
+    "split_attribute": "ghost_distance",
+    "entropy": 1.770702155809435,
+    "info_gain": 0.9687197717277645,
+    "samples": 915,
+    "depth": 0,
+    "class_counts": {
+      "AGGRESSIVE_BID": 54,
+      "CONSERVATIVE_BID": 28,
+      "FLEE_MINIMAX": 87,
+      "HUNT_POWER": 397,
+      "EXPLORE_ASTAR": 349
+    },
+    "children": {
+      "CRITICAL": {
+        "node_id": 1,
+        "is_leaf": false,
+        "majority_class": "HUNT_POWER",
+        "prediction": null,
+        "split_attribute": "auction_item_type",
+        "entropy": 0.7220525449069161,
+        "info_gain": 0.13955312819620924,
+        "samples": 479,
+        "depth": 1,
+        "class_counts": {
+          "AGGRESSIVE_BID": 5,
+          "FLEE_MINIMAX": 78,
+          "HUNT_POWER": 396
+        },
+        "children": {
+          "INFO": {
+            "node_id": 2,
+            "is_leaf": true,
+            "majority_class": "HUNT_POWER",
+            "prediction": "HUNT_POWER",
+            "split_attribute": null,
+            "entropy": 0.9988455359952018,
+            "info_gain": 0.0,
+            "samples": 25,
+            "depth": 2,
+            "class_counts": {
+              "FLEE_MINIMAX": 12,
+              "HUNT_POWER": 13
+            },
+            "children": {}
+          },
+          "NONE": {
+            "node_id": 14,
+            "is_leaf": true,
+            "majority_class": "HUNT_POWER",
+            "prediction": "HUNT_POWER",
+            "split_attribute": null,
+            "entropy": 0.5032583347756457,
+            "info_gain": 0.0,
+            "samples": 414,
+            "depth": 2,
+            "class_counts": {
+              "FLEE_MINIMAX": 46,
+              "HUNT_POWER": 368
+            },
+            "children": {}
+          },
+          "OFFENSIVE": {
+            "node_id": 24,
+            "is_leaf": true,
+            "majority_class": "FLEE_MINIMAX",
+            "prediction": "FLEE_MINIMAX",
+            "split_attribute": null,
+            "entropy": 0.996316519558962,
+            "info_gain": 0.0,
+            "samples": 28,
+            "depth": 2,
+            "class_counts": {
+              "FLEE_MINIMAX": 15,
+              "HUNT_POWER": 13
+            },
+            "children": {}
+          },
+          "SURVIVAL": {
+            "node_id": 32,
+            "is_leaf": false,
+            "majority_class": "AGGRESSIVE_BID",
+            "prediction": null,
+            "split_attribute": "wealth_tier",
+            "entropy": 1.4833557549816874,
+            "info_gain": 0.9287705856438879,
+            "samples": 12,
+            "depth": 2,
+            "class_counts": {
+              "AGGRESSIVE_BID": 5,
+              "FLEE_MINIMAX": 5,
+              "HUNT_POWER": 2
+            },
+            "children": {
+              "MEDIUM": {
+                "node_id": 33,
+                "is_leaf": true,
+                "majority_class": "FLEE_MINIMAX",
+                "prediction": "FLEE_MINIMAX",
+                "split_attribute": null,
+                "entropy": 0.9182958340544896,
+                "info_gain": 0.0,
+                "samples": 3,
+                "depth": 3,
+                "class_counts": {
+                  "FLEE_MINIMAX": 2,
+                  "HUNT_POWER": 1
+                },
+                "children": {}
+              },
+              "POOR": {
+                "node_id": 36,
+                "is_leaf": true,
+                "majority_class": "FLEE_MINIMAX",
+                "prediction": "FLEE_MINIMAX",
+                "split_attribute": null,
+                "entropy": 0.0,
+                "info_gain": 0.0,
+                "samples": 3,
+                "depth": 3,
+                "class_counts": {
+                  "FLEE_MINIMAX": 3
+                },
+                "children": {}
+              },
+              "RICH": {
+                "node_id": 37,
+                "is_leaf": true,
+                "majority_class": "AGGRESSIVE_BID",
+                "prediction": "AGGRESSIVE_BID",
+                "split_attribute": null,
+                "entropy": 0.6500224216483541,
+                "info_gain": 0.0,
+                "samples": 6,
+                "depth": 3,
+                "class_counts": {
+                  "AGGRESSIVE_BID": 5,
+                  "HUNT_POWER": 1
+                },
+                "children": {}
+              }
+            }
+          }
+        }
+      },
+      "NEAR": {
+        "node_id": 40,
+        "is_leaf": false,
+        "majority_class": "EXPLORE_ASTAR",
+        "prediction": null,
+        "split_attribute": "auction_item_type",
+        "entropy": 1.8485531474503314,
+        "info_gain": 0.9621696838759781,
+        "samples": 79,
+        "depth": 1,
+        "class_counts": {
+          "AGGRESSIVE_BID": 16,
+          "CONSERVATIVE_BID": 14,
+          "FLEE_MINIMAX": 9,
+          "HUNT_POWER": 1,
+          "EXPLORE_ASTAR": 39
+        },
+        "children": {
+          "INFO": {
+            "node_id": 41,
+            "is_leaf": true,
+            "majority_class": "AGGRESSIVE_BID",
+            "prediction": "AGGRESSIVE_BID",
+            "split_attribute": null,
+            "entropy": 0.9709505944546686,
+            "info_gain": 0.0,
+            "samples": 10,
+            "depth": 2,
+            "class_counts": {
+              "AGGRESSIVE_BID": 6,
+              "CONSERVATIVE_BID": 4
+            },
+            "children": {}
+          },
+          "NONE": {
+            "node_id": 45,
+            "is_leaf": false,
+            "majority_class": "EXPLORE_ASTAR",
+            "prediction": null,
+            "split_attribute": "life_status",
+            "entropy": 0.8257300165925858,
+            "info_gain": 0.6880476235340796,
+            "samples": 49,
+            "depth": 2,
+            "class_counts": {
+              "FLEE_MINIMAX": 9,
+              "HUNT_POWER": 1,
+              "EXPLORE_ASTAR": 39
+            },
+            "children": {
+              "HEALTHY": {
+                "node_id": 46,
+                "is_leaf": true,
+                "majority_class": "EXPLORE_ASTAR",
+                "prediction": "EXPLORE_ASTAR",
+                "split_attribute": null,
+                "entropy": 0.16866093149667025,
+                "info_gain": 0.0,
+                "samples": 40,
+                "depth": 3,
+                "class_counts": {
+                  "HUNT_POWER": 1,
+                  "EXPLORE_ASTAR": 39
+                },
+                "children": {}
+              },
+              "LOW": {
+                "node_id": 52,
+                "is_leaf": true,
+                "majority_class": "FLEE_MINIMAX",
+                "prediction": "FLEE_MINIMAX",
+                "split_attribute": null,
+                "entropy": 0.0,
+                "info_gain": 0.0,
+                "samples": 9,
+                "depth": 3,
+                "class_counts": {
+                  "FLEE_MINIMAX": 9
+                },
+                "children": {}
+              }
+            }
+          },
+          "OFFENSIVE": {
+            "node_id": 53,
+            "is_leaf": false,
+            "majority_class": "AGGRESSIVE_BID",
+            "prediction": null,
+            "split_attribute": "wealth_tier",
+            "entropy": 0.9910760598382222,
+            "info_gain": 0.6849774484867257,
+            "samples": 9,
+            "depth": 2,
+            "class_counts": {
+              "AGGRESSIVE_BID": 5,
+              "CONSERVATIVE_BID": 4
+            },
+            "children": {
+              "MEDIUM": {
+                "node_id": 54,
+                "is_leaf": true,
+                "majority_class": "AGGRESSIVE_BID",
+                "prediction": "AGGRESSIVE_BID",
+                "split_attribute": null,
+                "entropy": 0.0,
+                "info_gain": 0.0,
+                "samples": 3,
+                "depth": 3,
+                "class_counts": {
+                  "AGGRESSIVE_BID": 3
+                },
+                "children": {}
+              },
+              "POOR": {
+                "node_id": 55,
+                "is_leaf": true,
+                "majority_class": "CONSERVATIVE_BID",
+                "prediction": "CONSERVATIVE_BID",
+                "split_attribute": null,
+                "entropy": 0.0,
+                "info_gain": 0.0,
+                "samples": 3,
+                "depth": 3,
+                "class_counts": {
+                  "CONSERVATIVE_BID": 3
+                },
+                "children": {}
+              },
+              "RICH": {
+                "node_id": 56,
+                "is_leaf": true,
+                "majority_class": "AGGRESSIVE_BID",
+                "prediction": "AGGRESSIVE_BID",
+                "split_attribute": null,
+                "entropy": 0.9182958340544896,
+                "info_gain": 0.0,
+                "samples": 3,
+                "depth": 3,
+                "class_counts": {
+                  "AGGRESSIVE_BID": 2,
+                  "CONSERVATIVE_BID": 1
+                },
+                "children": {}
+              }
+            }
+          },
+          "SURVIVAL": {
+            "node_id": 61,
+            "is_leaf": false,
+            "majority_class": "CONSERVATIVE_BID",
+            "prediction": null,
+            "split_attribute": "wealth_tier",
+            "entropy": 0.9940302114769565,
+            "info_gain": 0.5526890321793798,
+            "samples": 11,
+            "depth": 2,
+            "class_counts": {
+              "AGGRESSIVE_BID": 5,
+              "CONSERVATIVE_BID": 6
+            },
+            "children": {
+              "MEDIUM": {
+                "node_id": 62,
+                "is_leaf": false,
+                "majority_class": "AGGRESSIVE_BID",
+                "prediction": null,
+                "split_attribute": "fog_uncertainty",
+                "entropy": 0.9709505944546686,
+                "info_gain": 0.4199730940219749,
+                "samples": 5,
+                "depth": 3,
+                "class_counts": {
+                  "AGGRESSIVE_BID": 3,
+                  "CONSERVATIVE_BID": 2
+                },
+                "children": {
+                  "HIGH": {
+                    "node_id": 63,
+                    "is_leaf": true,
+                    "majority_class": "AGGRESSIVE_BID",
+                    "prediction": "AGGRESSIVE_BID",
+                    "split_attribute": null,
+                    "entropy": 0.0,
+                    "info_gain": 0.0,
+                    "samples": 2,
+                    "depth": 4,
+                    "class_counts": {
+                      "AGGRESSIVE_BID": 2
+                    },
+                    "children": {}
+                  },
+                  "LOW": {
+                    "node_id": 64,
+                    "is_leaf": false,
+                    "majority_class": "CONSERVATIVE_BID",
+                    "prediction": null,
+                    "split_attribute": "life_status",
+                    "entropy": 0.9182958340544896,
+                    "info_gain": 0.2516291673878229,
+                    "samples": 3,
+                    "depth": 4,
+                    "class_counts": {
+                      "AGGRESSIVE_BID": 1,
+                      "CONSERVATIVE_BID": 2
+                    },
+                    "children": {
+                      "HEALTHY": {
+                        "node_id": 65,
+                        "is_leaf": true,
+                        "majority_class": "AGGRESSIVE_BID",
+                        "prediction": "AGGRESSIVE_BID",
+                        "split_attribute": null,
+                        "entropy": 1.0,
+                        "info_gain": 0.0,
+                        "samples": 2,
+                        "depth": 5,
+                        "class_counts": {
+                          "AGGRESSIVE_BID": 1,
+                          "CONSERVATIVE_BID": 1
+                        },
+                        "children": {}
+                      },
+                      "LOW": {
+                        "node_id": 66,
+                        "is_leaf": true,
+                        "majority_class": "CONSERVATIVE_BID",
+                        "prediction": "CONSERVATIVE_BID",
+                        "split_attribute": null,
+                        "entropy": 0.0,
+                        "info_gain": 0.0,
+                        "samples": 1,
+                        "depth": 5,
+                        "class_counts": {
+                          "CONSERVATIVE_BID": 1
+                        },
+                        "children": {}
+                      }
+                    }
+                  }
+                }
+              },
+              "POOR": {
+                "node_id": 67,
+                "is_leaf": true,
+                "majority_class": "CONSERVATIVE_BID",
+                "prediction": "CONSERVATIVE_BID",
+                "split_attribute": null,
+                "entropy": 0.0,
+                "info_gain": 0.0,
+                "samples": 4,
+                "depth": 3,
+                "class_counts": {
+                  "CONSERVATIVE_BID": 4
+                },
+                "children": {}
+              },
+              "RICH": {
+                "node_id": 68,
+                "is_leaf": true,
+                "majority_class": "AGGRESSIVE_BID",
+                "prediction": "AGGRESSIVE_BID",
+                "split_attribute": null,
+                "entropy": 0.0,
+                "info_gain": 0.0,
+                "samples": 2,
+                "depth": 3,
+                "class_counts": {
+                  "AGGRESSIVE_BID": 2
+                },
+                "children": {}
+              }
+            }
+          }
+        }
+      },
+      "SAFE": {
+        "node_id": 69,
+        "is_leaf": false,
+        "majority_class": "EXPLORE_ASTAR",
+        "prediction": null,
+        "split_attribute": "auction_item_type",
+        "entropy": 0.6776330918087943,
+        "info_gain": 0.5479263021720162,
+        "samples": 357,
+        "depth": 1,
+        "class_counts": {
+          "AGGRESSIVE_BID": 33,
+          "CONSERVATIVE_BID": 14,
+          "EXPLORE_ASTAR": 310
+        },
+        "children": {
+          "INFO": {
+            "node_id": 70,
+            "is_leaf": true,
+            "majority_class": "AGGRESSIVE_BID",
+            "prediction": "AGGRESSIVE_BID",
+            "split_attribute": null,
+            "entropy": 1.2389012566026305,
+            "info_gain": 0.0,
+            "samples": 13,
+            "depth": 2,
+            "class_counts": {
+              "AGGRESSIVE_BID": 8,
+              "CONSERVATIVE_BID": 4,
+              "EXPLORE_ASTAR": 1
+            },
+            "children": {}
+          },
+          "NONE": {
+            "node_id": 76,
+            "is_leaf": true,
+            "majority_class": "EXPLORE_ASTAR",
+            "prediction": "EXPLORE_ASTAR",
+            "split_attribute": null,
+            "entropy": 0.0,
+            "info_gain": 0.0,
+            "samples": 309,
+            "depth": 2,
+            "class_counts": {
+              "EXPLORE_ASTAR": 309
+            },
+            "children": {}
+          },
+          "OFFENSIVE": {
+            "node_id": 77,
+            "is_leaf": true,
+            "majority_class": "AGGRESSIVE_BID",
+            "prediction": "AGGRESSIVE_BID",
+            "split_attribute": null,
+            "entropy": 0.8708644692353644,
+            "info_gain": 0.0,
+            "samples": 24,
+            "depth": 2,
+            "class_counts": {
+              "AGGRESSIVE_BID": 17,
+              "CONSERVATIVE_BID": 7
+            },
+            "children": {}
+          },
+          "SURVIVAL": {
+            "node_id": 85,
+            "is_leaf": false,
+            "majority_class": "AGGRESSIVE_BID",
+            "prediction": null,
+            "split_attribute": "wealth_tier",
+            "entropy": 0.8453509366224364,
+            "info_gain": 0.8453509366224364,
+            "samples": 11,
+            "depth": 2,
+            "class_counts": {
+              "AGGRESSIVE_BID": 8,
+              "CONSERVATIVE_BID": 3
+            },
+            "children": {
+              "MEDIUM": {
+                "node_id": 86,
+                "is_leaf": true,
+                "majority_class": "AGGRESSIVE_BID",
+                "prediction": "AGGRESSIVE_BID",
+                "split_attribute": null,
+                "entropy": 0.0,
+                "info_gain": 0.0,
+                "samples": 1,
+                "depth": 3,
+                "class_counts": {
+                  "AGGRESSIVE_BID": 1
+                },
+                "children": {}
+              },
+              "POOR": {
+                "node_id": 87,
+                "is_leaf": true,
+                "majority_class": "CONSERVATIVE_BID",
+                "prediction": "CONSERVATIVE_BID",
+                "split_attribute": null,
+                "entropy": 0.0,
+                "info_gain": 0.0,
+                "samples": 3,
+                "depth": 3,
+                "class_counts": {
+                  "CONSERVATIVE_BID": 3
+                },
+                "children": {}
+              },
+              "RICH": {
+                "node_id": 88,
+                "is_leaf": true,
+                "majority_class": "AGGRESSIVE_BID",
+                "prediction": "AGGRESSIVE_BID",
+                "split_attribute": null,
+                "entropy": 0.0,
+                "info_gain": 0.0,
+                "samples": 7,
+                "depth": 3,
+                "class_counts": {
+                  "AGGRESSIVE_BID": 7
+                },
+                "children": {}
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
