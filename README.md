@@ -36,38 +36,38 @@ Each turn `T` executes deterministically inside `CyberArena.run_match()` without
 
 ```mermaid
 sequenceDiagram
-    participant Loop as "CyberArena.run_match"
+    participant Arena as "CyberArena.run_match"
     participant Market as "Auctioneer (Lane 2)"
     participant Engine as "MazeEngine (Lane 1)"
     participant Agent as "AgentPolicy + PathPlanner + ID3"
     participant Telemetry as "TelemetrySink (Lane 4)"
 
-    Loop->>Market: "maybe_open_auction(turn, total_money_supply, low_life_count)"
-    Market-->>Loop: "PublicAuctionState or None"
+    Arena->>Market: "maybe_open_auction(turn, total_money_supply, low_life_count)"
+    Market-->>Arena: "PublicAuctionState or None"
 
     loop For each living agent
-        Loop->>Engine: "build_observation(agent_id, public_auction, market_avg_price)"
-        Engine-->>Loop: "Fog-filtered AgentObservation"
-        Loop->>Agent: "decide(observation)"
+        Arena->>Engine: "build_observation(agent_id, public_auction, market_avg_price)"
+        Engine-->>Arena: "Fog-filtered AgentObservation"
+        Arena->>Agent: "decide(observation)"
         Agent->>Agent: "discretize_features -> ID3DecisionTree.predict"
         Agent->>Agent: "PathPlanner (Minimax AB / A* / BFS) + Bid sizing"
-        Agent-->>Loop: "AgentAction (move, bid, planned_path, id3_trace)"
+        Agent-->>Arena: "AgentAction (move, bid, planned_path, id3_trace)"
         opt Valid bid on open auction
-            Loop->>Market: "submit_bid(bid, wallet)"
+            Arena->>Market: "submit_bid(bid, wallet)"
         end
     end
 
-    Loop->>Market: "step_auction(turn, living_agent_wallets)"
-    Market-->>Loop: "AuctionOrderBook and optional AuctionResult"
+    Arena->>Market: "step_auction(turn, living_agent_wallets)"
+    Market-->>Arena: "AuctionOrderBook and optional AuctionResult"
     opt Auction cleared with winner
-        Loop->>Engine: "debit_wallet and apply_auction_item"
+        Arena->>Engine: "debit_wallet and apply_auction_item"
     end
 
-    Loop->>Engine: "step(move_actions)"
-    Engine-->>Loop: "Movement, coin pickups, ghost AI, collisions, timers"
+    Arena->>Engine: "step(move_actions)"
+    Engine-->>Arena: "Movement, coin pickups, ghost AI, collisions, timers"
 
     opt Telemetry sinks attached
-        Loop->>Telemetry: "on_tick(TelemetryTick)"
+        Arena->>Telemetry: "on_tick(TelemetryTick)"
     end
 ```
 
@@ -77,13 +77,13 @@ sequenceDiagram
 
 ### 1. Shannon Entropy & Information Gain (`brain/entropy.py`)
 
-Given a sample set $S$ with class distribution $p_i = \frac{|S_i|}{|S|}$ over decision classes $i \in \{1, \dots, c\}$, the Shannon entropy $H(S)$ in bits is:
+Given a sample set $S$ with class distribution $p_i = \frac{\vert{}S_i\vert{}}{\vert{}S\vert{}}$ over decision classes $i \in \{1, \dots, c\}$, the Shannon entropy $H(S)$ in bits is:
 
 $$H(S) = -\sum_{i=1}^{c} p_i \log_2(p_i) \quad \text{with } H(\emptyset) = 0 \text{ and } H(S) = 0 \text{ when } c \le 1$$
 
-For any discrete attribute $A \in \{\text{ghost\_distance}, \text{life\_status}, \text{wealth\_tier}, \text{auction\_item\_type}, \text{fog\_uncertainty}\}$ partitioning $S$ into subsets $\{S_v\}_{v \in \text{Values}(A)}$, the Information Gain is:
+For any discrete attribute $A \in \{\text{ghost-distance}, \text{life-status}, \text{wealth-tier}, \text{auction-item-type}, \text{fog-uncertainty}\}$ partitioning $S$ into subsets $\{S_v\}_{v \in \text{Values}(A)}$, the Information Gain is:
 
-$$IG(S, A) = H(S) - \sum_{v \in \text{Values}(A)} \frac{|S_v|}{|S|} H(S_v)$$
+$$IG(S, A) = H(S) - \sum_{v \in \text{Values}(A)} \frac{\vert{}S_v\vert{}}{\vert{}S\vert{}} H(S_v)$$
 
 `ID3DecisionTree` selects the split attribute maximizing $IG(S, A)$ with deterministic canonical ordering, applies gain pruning (`prune_by_gain`), and performs bottom-up reduced-error pruning (`post_prune_validation`) against a 20% held-out validation split.
 
@@ -105,19 +105,23 @@ Auctions open periodically every `auction_interval = 30` turns (`turn > 0`) or v
   - Eligible bids satisfy $b_i \ge P_{\text{reserve}}$ and $\text{Wallet}_i \ge b_i$.
   - Winner $i^* = \arg\max_{i \in \mathcal{E}} b_i$ (tie-broken deterministically via `tied[turn % len(tied)]`).
   - Clearing price:
-    $$P_{\text{clear}} = \begin{cases} P_{\text{reserve}}, & |\mathcal{E}| = 1 \\ \max\left(\max_{j \in \mathcal{E} \setminus \{i^*\}} b_j,\; P_{\text{reserve}}\right), & |\mathcal{E}| \ge 2 \end{cases}$$
+
+$$P_{\text{clear}} = \begin{cases} P_{\text{reserve}}, & \vert{}\mathcal{E}\vert{} = 1 \\ \max\left(\max_{j \in \mathcal{E} \setminus \{i^*\}} b_j,\; P_{\text{reserve}}\right), & \vert{}\mathcal{E}\vert{} \ge 2 \end{cases}$$
+
 - **Dutch (Descending Clock, `dutch_duration_ticks = 5`)**:
   - Opens at $P_{\text{start}} = \text{round}(2.0 \cdot P_{\text{reserve}}, 2)$ (or $P_{\text{reserve}}$ if `dutch_duration_ticks <= 1`).
   - Clears immediately at `current_price` on the first tick where one or more solvent agents submit `accept_dutch=True` with $b_i \ge P_{\text{current}}$ and $\text{Wallet}_i \ge \max(P_{\text{current}}, b_i)$ (tie-broken via `claims[turn % len(claims)]`).
   - If unclaimed, price descends linearly toward $P_{\text{reserve}}$:
-    $$P(t_{\text{rem}}) = \max\left(P_{\text{reserve}},\; \text{round}\left(P_{\text{reserve}} + (P_{\text{start}} - P_{\text{reserve}}) \cdot \frac{t_{\text{rem}} - 1}{T - 1},\; 2\right)\right)$$
-    and expires unsold if $t_{\text{rem}}$ reaches `0`.
+
+$$P(t_{\text{rem}}) = \max\left(P_{\text{reserve}},\; \text{round}\left(P_{\text{reserve}} + (P_{\text{start}} - P_{\text{reserve}}) \cdot \frac{t_{\text{rem}} - 1}{T - 1},\; 2\right)\right)$$
+
+  - Expires unsold if $t_{\text{rem}}$ reaches `0`.
 
 ### 4. Official Match Score (`core/contracts.py`)
 
 At every tick and at match completion, each agent's official competitive score is computed by `compute_score`:
 
-$$\text{Score} = \text{Wallet} + (0.3 \times \text{Turns\_Survived}) + (10 \times \text{Remaining\_Lives})$$
+$$\text{Score} = \text{Wallet} + (0.3 \times \text{Turns Survived}) + (10 \times \text{Remaining Lives})$$
 
 Standings rank agents by descending `final_score`, then `turns_survived`, `remaining_lives`, `final_wallet`, and ascending `agent_id`.
 
