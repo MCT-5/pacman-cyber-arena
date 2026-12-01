@@ -8,14 +8,15 @@ import subprocess
 import sys
 from pathlib import Path
 
-from agents import BaselineCyberAgent
-from arena import CyberArena, bootstrap_default_trees
+from agents import BaselineCyberAgent, BayesianMCTSAgent
+from arena import CyberArena, bootstrap_default_trees, load_replay_file
 from core.contracts import (
     AgentAction,
     AgentObservation,
     AgentProtocol,
     AuctionResult,
     BehaviorProfile,
+    BeliefHeatmap,
     DecisionLogRecord,
     Direction,
     EventType,
@@ -24,13 +25,14 @@ from core.contracts import (
     Position,
     PublicAuctionState,
     PublicAuctionSummary,
+    ReplayMetadata,
     TelemetryTick,
     compute_score,
     dumps_contract,
 )
 from engine import PathPlanner, parse_ascii_layout
 from main import main
-from telemetry import TelemetryCollector
+from telemetry import DashboardServer, TelemetryCollector
 
 
 def test_full_four_agent_match_and_compute_score_compliance() -> None:
@@ -400,13 +402,24 @@ def test_cli_smoke_headless_evolve_and_tournament(tmp_path: Path) -> None:
 
 
 def test_champion_gen3_default_wiring() -> None:
-    """Verify agents/champion_gen3.json loads cleanly and is wired as CyberArena default."""
+    """Verify both v1 and v2 Gen-3 champion trees load cleanly and v2 champion is wired as default."""
     from brain import ID3DecisionTree
-    from arena import DEFAULT_CHAMPION_TREE_PATH
+    from arena import (
+        DEFAULT_CHAMPION_TREE_PATH,
+        DEFAULT_V1_CHAMPION_TREE_PATH,
+        DEFAULT_V2_CHAMPION_TREE_PATH,
+    )
 
-    assert DEFAULT_CHAMPION_TREE_PATH.is_file()
+    assert DEFAULT_V1_CHAMPION_TREE_PATH.is_file()
+    assert DEFAULT_V2_CHAMPION_TREE_PATH.is_file()
+    assert DEFAULT_CHAMPION_TREE_PATH == DEFAULT_V2_CHAMPION_TREE_PATH
+
+    champion_v1 = ID3DecisionTree.load_json(DEFAULT_V1_CHAMPION_TREE_PATH)
+    assert champion_v1.generation == 3
+
     champion = ID3DecisionTree.load_json(DEFAULT_CHAMPION_TREE_PATH)
     assert champion.generation == 3
+    assert champion.tree_id == "survivor_gen3"
 
     arena = CyberArena(config=GameConfig(max_turns=15))
     for profile, tree in arena.trees.items():
@@ -416,3 +429,221 @@ def test_champion_gen3_default_wiring() -> None:
     summary, _ = arena.run_match(match_id="champion_default_check", seed=99)
     assert summary.total_turns > 0
     assert len(summary.standings) == 4
+
+
+def test_bayesian_mcts_agent_end_to_end_and_belief_heatmap() -> None:
+    """Verify BayesianMCTSAgent runs end-to-end with auto-injected MCTSPlanner and emits BeliefHeatmap."""
+    collector = TelemetryCollector(max_buffered_ticks=200)
+    created_agents: list[BayesianMCTSAgent] = []
+
+    def _factory(aid: str, prof: BehaviorProfile, tree, planner, cfg):
+        agent = BayesianMCTSAgent(aid, prof, tree, planner, cfg)
+        created_agents.append(agent)
+        return agent
+
+    config = GameConfig(
+        max_turns=30,
+        mcts_simulations=24,
+        mcts_rollout_depth=5,
+    )
+    arena = CyberArena(
+        config=config,
+        agent_factory=_factory,
+        telemetry_sinks=(collector,),
+    )
+    summary, logs = arena.run_match(
+        match_id="bayesian_mcts_e2e",
+        seed=17,
+        collect_decision_logs=True,
+    )
+
+    assert len(created_agents) == 4
+    assert all(agent.mcts_planner is not None for agent in created_agents)
+    assert summary.total_turns > 0
+    assert len(summary.standings) == 4
+    assert len(logs) > 0
+
+    ticks = collector.get_ticks()
+    assert len(ticks) > 0
+    saw_heatmap = False
+    for snap in ticks[-1].agents:
+        if snap.belief_heatmap is not None:
+            saw_heatmap = True
+            assert isinstance(snap.belief_heatmap, BeliefHeatmap)
+            assert snap.belief_heatmap.entropy >= 0.0
+    assert saw_heatmap
+
+    # Verify JSON serialization includes belief_heatmap
+    parsed_tick = json.loads(dumps_contract(ticks[0]))
+    assert "belief_heatmap" in parsed_tick["agents"][0]
+    assert parsed_tick["agents"][0]["belief_heatmap"] is not None
+
+
+def test_progressive_liquidity_tax_and_event_privacy() -> None:
+    """Verify progressive idle-liquidity tax debits wallets, emits telemetry events, and preserves FoV privacy."""
+    collector = TelemetryCollector(max_buffered_ticks=200)
+    privacy_violations: list[str] = []
+
+    class _TaxPrivacySpy(BaselineCyberAgent):
+        def decide(self, observation: AgentObservation) -> AgentAction:
+            for ev in observation.recent_events:
+                if ev.event_type is EventType.LIQUIDITY_TAX_APPLIED and ev.agent_id != self.agent_id:
+                    privacy_violations.append(f"{self.agent_id} saw tax event for {ev.agent_id}")
+            return super().decide(observation)
+
+    config = GameConfig(
+        max_turns=25,
+        initial_wallet=120.0,
+        liquidity_tax_threshold=70.0,
+        liquidity_tax_rate=0.05,
+        liquidity_tax_max_rate=0.25,
+        liquidity_tax_interval=5,
+        ghost_pressure_start_turn=10,
+        ghost_pressure_interval=5,
+    )
+    arena = CyberArena(
+        config=config,
+        agent_factory=lambda aid, prof, tree, planner, cfg: _TaxPrivacySpy(
+            aid, prof, tree, planner, cfg
+        ),
+        telemetry_sinks=(collector,),
+    )
+    summary, _ = arena.run_match(match_id="tax_privacy_e2e", seed=23)
+
+    assert summary.total_turns > 0
+    assert not privacy_violations
+
+    tax_events = [
+        ev
+        for tick in collector.get_ticks()
+        for ev in tick.events
+        if ev.event_type is EventType.LIQUIDITY_TAX_APPLIED
+    ]
+    assert len(tax_events) > 0
+    for ev in tax_events:
+        assert ev.agent_id is not None
+        assert float(ev.metadata["tax_amount"]) > 0.0
+
+
+def test_human_controlled_agent_and_live_tree_topologies() -> None:
+    """Verify HumanControlledAgent wiring and live ID3 TreeVisualPayload push to DashboardServer."""
+    dashboard = DashboardServer()
+    layout_ascii = "\n".join(
+        [
+            "%%%%%%%%%",
+            "%P..C..P%",
+            "%.......%",
+            "%P..G..P%",
+            "%%%%%%%%%",
+        ]
+    )
+    layout = parse_ascii_layout(layout_ascii, layout_name="human_tree_test")
+    # Queue an explicit EAST move for pacman_0 before match starts
+    dashboard.submit_move(Direction.EAST, agent_id="pacman_0", turn=0)
+
+    config = GameConfig(max_turns=8)
+    arena = CyberArena(
+        layout=layout,
+        config=config,
+        telemetry_sinks=(dashboard,),
+    )
+    summary, _ = arena.run_match(
+        match_id="human_tree_e2e",
+        seed=5,
+        human_input=dashboard,
+        human_agent_id="pacman_0",
+    )
+
+    assert summary.total_turns > 0
+    topologies = dashboard.get_tree_topologies()
+    assert "pacman_0" in topologies
+    assert len(topologies) == 4
+    p0_tree = topologies["pacman_0"]
+    assert p0_tree["node_count"] > 0
+    assert len(p0_tree["nodes"]) == p0_tree["node_count"]
+    assert len(p0_tree["active_node_ids"]) >= 1
+
+    client = dashboard.create_app().test_client()
+    resp_trees = client.get("/api/trees")
+    assert resp_trees.status_code == 200
+    trees_json = resp_trees.get_json()
+    assert "pacman_0" in trees_json["trees"]
+
+    resp_state = client.get("/api/state")
+    assert resp_state.status_code == 200
+    state_json = resp_state.get_json()
+    assert state_json["match_id"] == "human_tree_e2e"
+    assert state_json["tick"] is not None
+    # pacman_0 started at (1, 1) and moved EAST at turn 0 (and persisted EAST when legal)
+    p0_snap = next(a for a in state_json["tick"]["agents"] if a["agent_id"] == "pacman_0")
+    assert p0_snap["position"]["col"] > 1
+
+
+def test_replay_recording_loading_and_v2_cli_smoke(tmp_path: Path) -> None:
+    """Verify v2.0 CLI flags (--meta-balance, --agent-variant variant_5, --record-replay, --replay)."""
+    replay_path = tmp_path / "replays" / "match_v2.jsonl"
+
+    rc_headless = main(
+        [
+            "--headless",
+            "--matches",
+            "2",
+            "--seed",
+            "15",
+            "--max-turns",
+            "30",
+            "--meta-balance",
+            "--agent-variant",
+            "variant_5",
+            "--record-replay",
+            str(replay_path),
+        ]
+    )
+    assert rc_headless == 0
+    assert replay_path.is_file()
+
+    lines = [line for line in replay_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(lines) >= 4  # header + >=2 frames + summary
+    header = json.loads(lines[0])
+    assert header["schema_version"] == "2.0"
+    assert header["total_frames"] >= 1
+    last_frame = json.loads(lines[-2])
+    assert last_frame["is_terminal"] is True
+    trailer = json.loads(lines[-1])
+    assert "winner_id" in trailer and "standings" in trailer
+
+    rc_tournament = main(
+        [
+            "--tournament",
+            "--matches",
+            "2",
+            "--seed",
+            "25",
+            "--max-turns",
+            "30",
+            "--agent-variant",
+            "variant_5",
+        ]
+    )
+    assert rc_tournament == 0
+
+    rc_replay = main(["--replay", str(replay_path)])
+    assert rc_replay == 0
+
+    dashboard = DashboardServer()
+    meta = load_replay_file(replay_path, dashboard)
+    assert isinstance(meta, ReplayMetadata)
+    assert meta.total_frames == header["total_frames"]
+    assert dashboard.get_replay_meta()["loaded"] is True
+
+    client = dashboard.create_app().test_client()
+    assert client.get("/api/replay/meta").status_code == 200
+    assert client.get("/api/replay/frame/0").status_code == 200
+
+    # Missing & empty replay files return clean non-zero CLI exit code instead of raising
+    missing_rc = main(["--replay", str(tmp_path / "does_not_exist.jsonl")])
+    assert missing_rc == 2
+    empty_file = tmp_path / "empty.jsonl"
+    empty_file.write_text("", encoding="utf-8")
+    empty_rc = main(["--replay", str(empty_file)])
+    assert empty_rc == 2

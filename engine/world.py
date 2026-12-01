@@ -463,6 +463,14 @@ class MazeEngine:
         ghost_prev = {g.ghost_id: g.position for g in self._ghosts}
         any_power_pellet = self._any_living_power_pellet()
         living_agents = [self._agents[aid] for aid in self._agent_order if self._agents[aid].alive]
+        cfg = self._config
+        extra_chase_step = (
+            not any_power_pellet
+            and bool(living_agents)
+            and cfg.ghost_pressure_start_turn > 0
+            and self._turn >= cfg.ghost_pressure_start_turn
+            and (self._turn - cfg.ghost_pressure_start_turn) % max(1, cfg.ghost_pressure_interval) == 0
+        )
 
         for ghost in self._ghosts:
             if ghost.bribed_target_id is not None and not self._is_agent_alive(ghost.bribed_target_id):
@@ -486,6 +494,15 @@ class MazeEngine:
                 ghost.bribe_path = ()
                 if living_agents:
                     self._move_directional_ghost(ghost, living_agents, scared=False)
+                    if extra_chase_step:
+                        g_init = ghost_prev[ghost.ghost_id]
+                        hit_on_first = any(
+                            a.position == ghost.position
+                            or (pacman_prev[a.agent_id] == ghost.position and a.position == g_init)
+                            for a in living_agents
+                        )
+                        if not hit_on_first:
+                            self._move_directional_ghost(ghost, living_agents, scared=False)
 
         # 4. Resolve same-tile AND head-on edge-swap collisions simultaneously (two-phase).
         just_respawned: set[str] = set()
@@ -708,6 +725,53 @@ class MazeEngine:
 
     def get_turn(self) -> int:
         return self._turn
+
+    def get_ghost_pressure_tier(self) -> int:
+        cfg = self._config
+        if cfg.ghost_pressure_start_turn <= 0 or self._turn < cfg.ghost_pressure_start_turn:
+            return 0
+        return 1 + (self._turn - cfg.ghost_pressure_start_turn) // max(1, cfg.ghost_pressure_interval)
+
+    def apply_liquidity_tax(
+        self,
+        tax_by_agent: Mapping[str, float],
+    ) -> tuple[GameEvent, ...]:
+        self._require_layout()
+        events: list[GameEvent] = []
+        for aid in self._agent_order:
+            if aid not in tax_by_agent:
+                continue
+            raw_tax = tax_by_agent[aid]
+            if isinstance(raw_tax, bool) or not isinstance(raw_tax, (int, float)):
+                raise TypeError(
+                    f"tax for {aid!r} must be a real number, got {type(raw_tax).__name__}"
+                )
+            f_tax = float(raw_tax)
+            if not math.isfinite(f_tax) or f_tax < 0.0:
+                raise ValueError(
+                    f"tax for {aid!r} must be finite and non-negative, got {raw_tax!r}"
+                )
+            agent = self._agents[aid]
+            if not agent.alive or f_tax <= 0.0:
+                continue
+            actual_tax = min(agent.wallet, round(f_tax, 6))
+            if actual_tax <= 0.0:
+                continue
+            agent.wallet = max(0.0, round(agent.wallet - actual_tax, 6))
+            events.append(
+                GameEvent(
+                    event_type=EventType.LIQUIDITY_TAX_APPLIED,
+                    turn=self._turn,
+                    agent_id=aid,
+                    message=f"{aid} paid liquidity tax {actual_tax}",
+                    metadata={
+                        "tax_amount": actual_tax,
+                        "wallet_after": agent.wallet,
+                    },
+                )
+            )
+        self._pending_events.extend(events)
+        return tuple(events)
 
     def get_agent_explored_tiles(self, agent_id: str) -> frozenset[Position]:
         return frozenset(self._require_agent(agent_id).explored_tiles)
@@ -969,6 +1033,8 @@ class MazeEngine:
                                 message=ev.message,
                             )
                         )
+                elif ev.event_type is EventType.LIQUIDITY_TAX_APPLIED:
+                    continue
                 else:
                     filtered.append(ev)
                 continue
@@ -1081,6 +1147,9 @@ class MazeEngine:
                         metadata=safe_meta,
                     )
                 )
+            elif ev.event_type is EventType.LIQUIDITY_TAX_APPLIED:
+                if is_self:
+                    filtered.append(ev)
             else:
                 if is_self or eid in visible_agent_ids:
                     filtered.append(ev)

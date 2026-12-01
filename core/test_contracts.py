@@ -27,6 +27,7 @@ from core.contracts import (
     AuctionTrigger,
     AuctionType,
     BehaviorProfile,
+    BeliefHeatmap,
     Bid,
     ContractJSONEncoder,
     DecisionClass,
@@ -43,6 +44,7 @@ from core.contracts import (
     GhostDistanceBucket,
     GhostMode,
     GhostTelemetrySnapshot,
+    HumanCommand,
     ID3DecisionTrace,
     ItemCategory,
     ItemType,
@@ -51,10 +53,15 @@ from core.contracts import (
     Position,
     PublicAuctionState,
     PublicAuctionSummary,
+    ReplayFrame,
+    ReplayMetadata,
     SearchAlgorithm,
     SelfAgentState,
     StaticMazeLayout,
     TelemetryTick,
+    TreeVisualEdge,
+    TreeVisualNode,
+    TreeVisualPayload,
     VisibleAgentInfo,
     VisibleGhostInfo,
     WealthTierBucket,
@@ -483,3 +490,169 @@ def test_recursive_metadata_freezing() -> None:
     assert ev.metadata["nested_t"] == (((1, 2),),)
     with pytest.raises(TypeError):
         ev.metadata["inner"]["k"] = (3,)  # type: ignore[index]
+
+
+def test_v2_contracts_immutability_anti_cheat_and_serialization() -> None:
+    cfg = GameConfig()
+    assert cfg.liquidity_tax_rate == 0.0
+    assert cfg.ghost_pressure_start_turn == 0
+    assert cfg.mcts_simulations == 48
+    assert SearchAlgorithm.MCTS.value == "MCTS"
+    assert EventType.LIQUIDITY_TAX_APPLIED.value == "LIQUIDITY_TAX_APPLIED"
+
+    with pytest.raises(ValueError):
+        GameConfig(liquidity_tax_rate=1.5)
+    with pytest.raises(ValueError):
+        GameConfig(mcts_simulations=0)
+
+    # BeliefHeatmap probability validation & immutability
+    hm = BeliefHeatmap(
+        agent_id="pacman_0",
+        ghost_probabilities={Position(2, 3): 0.7, Position(2, 4): 0.3},
+        rival_probabilities={Position(1, 3): 1.0},
+        entropy=0.881,
+        turn=10,
+    )
+    assert isinstance(hm.ghost_probabilities, MappingProxyType)
+    with pytest.raises(FrozenInstanceError):
+        hm.entropy = 0.0  # type: ignore[misc]
+    with pytest.raises(ValueError):
+        BeliefHeatmap(agent_id="p0", ghost_probabilities={Position(1, 1): 1.5})
+
+    # HumanCommand validation
+    cmd = HumanCommand(agent_id="pacman_0", move=Direction.NORTH, bid_amount=25.0, seq=1)
+    assert cmd.move is Direction.NORTH
+    with pytest.raises(ValueError):
+        HumanCommand(agent_id="pacman_0", bid_amount=-1.0)
+
+    # TreeVisualPayload & ReplayFrame / ReplayMetadata JSON round-trip
+    node0 = TreeVisualNode(
+        node_id=0,
+        is_leaf=False,
+        depth=0,
+        samples=20,
+        entropy=1.0,
+        info_gain=0.5,
+        split_attribute="ghost_distance",
+        class_counts={"EXPLORE_ASTAR": 12, "FLEE_MINIMAX": 8},
+        label="ghost_distance?",
+        x=0.5,
+        y=0.1,
+        active=True,
+    )
+    node1 = TreeVisualNode(
+        node_id=1,
+        is_leaf=True,
+        depth=1,
+        samples=8,
+        entropy=0.0,
+        prediction=DecisionClass.FLEE_MINIMAX,
+        majority_class=DecisionClass.FLEE_MINIMAX,
+        label="LEAF: FLEE_MINIMAX",
+        parent_id=0,
+        edge_label="CRITICAL",
+        x=0.25,
+        y=0.9,
+        active=True,
+    )
+    edge = TreeVisualEdge(source_id=0, target_id=1, branch_label="CRITICAL", samples=8, active=True)
+    tree_payload = TreeVisualPayload(
+        tree_id="t_v2",
+        generation=3,
+        profile=BehaviorProfile.SPECULATOR,
+        nodes=(node0, node1),
+        edges=(edge,),
+        active_node_ids=(0, 1),
+        active_edge_keys=(edge.edge_key,),
+        predicted_class=DecisionClass.FLEE_MINIMAX,
+        confidence=1.0,
+    )
+    assert tree_payload.node_count == 2
+    assert tree_payload.max_depth == 1
+    assert edge.edge_key == "0->1"
+
+    obs = _sample_observation()
+    tick = TelemetryTick(
+        match_id="m_v2",
+        turn=10,
+        total_money_supply=120.0,
+        remaining_coins=4,
+        agents=(
+            AgentTelemetrySnapshot(
+                agent_id="pacman_0",
+                profile=BehaviorProfile.SPECULATOR,
+                position=Position(1, 1),
+                alive=True,
+                wallet=60.0,
+                lives=3,
+                turns_survived=10,
+                score=compute_score(60.0, 10, 3),
+                grace_shield_turns=0,
+                power_pellet_turns=0,
+                sonar_turns=0,
+                emp_turns=0,
+                move=Direction.EAST,
+                belief_heatmap=hm,
+            ),
+        ),
+        ghosts=(),
+    )
+    meta = ReplayMetadata(match_id="m_v2", layout=obs.static_layout, config=cfg, total_frames=1)
+    frame = ReplayFrame(
+        match_id="m_v2",
+        turn=10,
+        tick=tick,
+        frame_index=0,
+        remaining_coin_positions=frozenset({Position(1, 2)}),
+        ghost_pressure_tier=1,
+        liquidity_tax_collected=2.5,
+        is_terminal=False,
+    )
+    for payload in (hm, cmd, tree_payload, meta, frame):
+        parsed = json.loads(dumps_contract(payload))
+        assert isinstance(parsed, dict)
+
+    # Anti-cheat: AgentObservation rejects rival LIQUIDITY_TAX_APPLIED & private nested metadata
+    with pytest.raises(ValueError):
+        AgentObservation(
+            turn=10,
+            self_state=obs.self_state,
+            static_layout=obs.static_layout,
+            visible_coins=obs.visible_coins,
+            visible_agents=obs.visible_agents,
+            visible_ghosts=obs.visible_ghosts,
+            explored_tiles=obs.explored_tiles,
+            visibility_radius=4,
+            sonar_active=False,
+            public_auction=None,
+            market_avg_price=30.0,
+            recent_events=(
+                GameEvent(
+                    event_type=EventType.LIQUIDITY_TAX_APPLIED,
+                    turn=10,
+                    agent_id="pacman_1",
+                ),
+            ),
+        )
+    with pytest.raises(ValueError):
+        AgentObservation(
+            turn=10,
+            self_state=obs.self_state,
+            static_layout=obs.static_layout,
+            visible_coins=obs.visible_coins,
+            visible_agents=obs.visible_agents,
+            visible_ghosts=obs.visible_ghosts,
+            explored_tiles=obs.explored_tiles,
+            visibility_radius=4,
+            sonar_active=False,
+            public_auction=None,
+            market_avg_price=30.0,
+            recent_events=(
+                GameEvent(
+                    event_type=EventType.COIN_COLLECTED,
+                    turn=10,
+                    agent_id="pacman_1",
+                    metadata={"nested": {"wallet": 99.0}},
+                ),
+            ),
+        )

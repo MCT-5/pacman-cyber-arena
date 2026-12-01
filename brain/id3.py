@@ -17,6 +17,9 @@ from core.contracts import (
     FeatureName,
     FeatureVector,
     ID3DecisionTrace,
+    TreeVisualEdge,
+    TreeVisualNode,
+    TreeVisualPayload,
 )
 
 from brain.entropy import information_gain, shannon_entropy
@@ -561,6 +564,188 @@ class ID3DecisionTree:
             cid = f"N{child.node_id}"
             out.append(f'    {nid} -->|"{branch}"| {cid}')
             self._format_mermaid(child, out)
+
+    def export_graph_payload(
+        self,
+        trace: ID3DecisionTrace | None = None,
+        *,
+        agent_id: str | None = None,
+        turn: int | None = None,
+    ) -> TreeVisualPayload:
+        """Export normalized 2D tree topology and optional trace highlights."""
+        return build_tree_visual_payload(
+            self,
+            trace=trace,
+            agent_id=agent_id,
+            turn=turn,
+        )
+
+
+def _collect_layout(
+    node: ID3Node,
+    leaves: list[ID3Node],
+    nodes_by_id: dict[int, ID3Node],
+) -> int:
+    nodes_by_id[node.node_id] = node
+    max_depth = node.depth
+    if node.is_leaf or not node.children:
+        leaves.append(node)
+        return max_depth
+    for _, child in sorted(node.children.items()):
+        max_depth = max(max_depth, _collect_layout(child, leaves, nodes_by_id))
+    return max_depth
+
+
+def _assign_internal_x(node: ID3Node, x_coords: dict[int, float]) -> float:
+    if node.node_id in x_coords:
+        return x_coords[node.node_id]
+    child_xs = [
+        _assign_internal_x(child, x_coords)
+        for _, child in sorted(node.children.items())
+    ]
+    x_val = round((child_xs[0] + child_xs[-1]) / 2.0, 6)
+    x_coords[node.node_id] = x_val
+    return x_val
+
+
+def _format_visual_node_label(node: ID3Node) -> str:
+    if node.is_leaf:
+        pred = (
+            node.prediction
+            if node.prediction is not None
+            else node.majority_class
+        )
+        count = node.class_counts.get(pred.value, 0)
+        return f"{pred.value} ({count}/{node.samples})"
+    attr_name = (
+        node.split_attribute.value if node.split_attribute is not None else "UNKNOWN"
+    )
+    return f"{attr_name} (n={node.samples})"
+
+
+def build_tree_visual_payload(
+    tree: ID3DecisionTree,
+    trace: ID3DecisionTrace | None = None,
+    *,
+    agent_id: str | None = None,
+    turn: int | None = None,
+) -> TreeVisualPayload:
+    """Build a serialized TreeVisualPayload with normalized 2D layout and trace highlights."""
+    root = tree.root
+    if root is None:
+        raise RuntimeError(
+            "ID3DecisionTree must be fitted before exporting graph payload"
+        )
+
+    leaves: list[ID3Node] = []
+    nodes_by_id: dict[int, ID3Node] = {}
+    max_depth = _collect_layout(root, leaves, nodes_by_id)
+
+    x_coords: dict[int, float] = {}
+    num_leaves = len(leaves)
+    for idx, leaf in enumerate(leaves):
+        if num_leaves <= 1:
+            x_coords[leaf.node_id] = 0.5
+        else:
+            x_coords[leaf.node_id] = round(0.05 + 0.9 * (idx / (num_leaves - 1)), 6)
+    _assign_internal_x(root, x_coords)
+
+    active_node_ids_list: list[int] = []
+    active_node_id_set: set[int] = set()
+    active_edge_keys_list: list[str] = []
+    active_edge_key_set: set[str] = set()
+
+    if trace is not None:
+        terminal_node: ID3Node | None = root
+        for step in trace.steps:
+            src_node = nodes_by_id.get(step.node_id)
+            if src_node is None:
+                terminal_node = None
+                break
+            if src_node.node_id not in active_node_id_set:
+                active_node_id_set.add(src_node.node_id)
+                active_node_ids_list.append(src_node.node_id)
+            if step.branch_taken == "FALLBACK":
+                terminal_node = src_node
+                break
+            child = src_node.children.get(step.branch_taken)
+            if child is None:
+                terminal_node = None
+                break
+            edge_key = f"{src_node.node_id}->{child.node_id}"
+            if edge_key not in active_edge_key_set:
+                active_edge_key_set.add(edge_key)
+                active_edge_keys_list.append(edge_key)
+            terminal_node = child
+        if terminal_node is not None and terminal_node.node_id not in active_node_id_set:
+            active_node_id_set.add(terminal_node.node_id)
+            active_node_ids_list.append(terminal_node.node_id)
+
+    visual_nodes: list[TreeVisualNode] = []
+    visual_edges: list[TreeVisualEdge] = []
+    depth_denom = max(1, max_depth)
+
+    # Explicit iterative preorder stack avoids nested closure cyclic GC references.
+    stack: list[tuple[ID3Node, int | None, str]] = [(root, None, "")]
+    while stack:
+        node, parent_id, edge_label = stack.pop()
+        y_val = round(0.1 + 0.8 * (node.depth / depth_denom), 6)
+        visual_nodes.append(
+            TreeVisualNode(
+                node_id=node.node_id,
+                is_leaf=node.is_leaf,
+                depth=node.depth,
+                samples=node.samples,
+                entropy=node.entropy,
+                info_gain=node.info_gain,
+                split_attribute=(
+                    node.split_attribute.value
+                    if node.split_attribute is not None
+                    else None
+                ),
+                majority_class=node.majority_class,
+                prediction=node.prediction,
+                class_counts=node.class_counts,
+                label=_format_visual_node_label(node),
+                parent_id=parent_id,
+                edge_label=edge_label,
+                x=x_coords[node.node_id],
+                y=y_val,
+                active=node.node_id in active_node_id_set,
+            )
+        )
+        sorted_children = sorted(node.children.items())
+        for branch, child in sorted_children:
+            edge_key = f"{node.node_id}->{child.node_id}"
+            visual_edges.append(
+                TreeVisualEdge(
+                    source_id=node.node_id,
+                    target_id=child.node_id,
+                    branch_label=branch,
+                    edge_key=edge_key,
+                    samples=child.samples,
+                    active=edge_key in active_edge_key_set,
+                )
+            )
+        for branch, child in reversed(sorted_children):
+            stack.append((child, node.node_id, branch))
+
+    return TreeVisualPayload(
+        tree_id=tree.tree_id,
+        generation=tree.generation,
+        profile=tree.profile,
+        nodes=tuple(visual_nodes),
+        edges=tuple(visual_edges),
+        active_node_ids=tuple(active_node_ids_list),
+        active_edge_keys=tuple(active_edge_keys_list),
+        root_id=root.node_id,
+        predicted_class=trace.predicted_class if trace is not None else None,
+        confidence=trace.confidence if trace is not None else 0.0,
+        max_depth=max_depth,
+        node_count=len(visual_nodes),
+        agent_id=agent_id,
+        turn=turn,
+    )
 
 
 def _max_node_id(node: ID3Node) -> int:

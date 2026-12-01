@@ -9,8 +9,13 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from agents import BaselineCyberAgent
-from brain import EvolutionPipeline, ID3DecisionTree, generate_synthetic_dataset
+from agents import BaselineCyberAgent, BayesianMCTSAgent, HumanControlledAgent
+from brain import (
+    EvolutionPipeline,
+    ID3DecisionTree,
+    build_tree_visual_payload,
+    generate_synthetic_dataset,
+)
 from core.contracts import (
     AgentAction,
     AgentMatchStanding,
@@ -20,6 +25,7 @@ from core.contracts import (
     AuctionOrderBook,
     AuctionType,
     BehaviorProfile,
+    BeliefHeatmap,
     DecisionClass,
     DecisionLogRecord,
     DecisionTreeProtocol,
@@ -28,17 +34,23 @@ from core.contracts import (
     FeatureVector,
     GameConfig,
     GameEvent,
+    HumanInputProtocol,
     ItemType,
+    MCTSPlannerProtocol,
     MatchSummary,
     PathPlannerProtocol,
     PublicAuctionSummary,
+    ReplayFrame,
+    ReplayMetadata,
     StaticMazeLayout,
     TelemetrySinkProtocol,
     TelemetryTick,
+    TreeVisualPayload,
     compute_score,
     discretize_features,
+    dumps_contract,
 )
-from engine import DEFAULT_ARENA_LAYOUT, MazeEngine, PathPlanner
+from engine import DEFAULT_ARENA_LAYOUT, MCTSPlanner, MazeEngine, PathPlanner
 from market import Auctioneer
 from telemetry import AnalyticsEngine, HeadlessBatchReport, HeadlessRunner
 
@@ -49,8 +61,18 @@ DEFAULT_PROFILE_ORDER: tuple[BehaviorProfile, ...] = (
     BehaviorProfile.BALANCED,
 )
 
-DEFAULT_CHAMPION_TREE_PATH: Path = (
+DEFAULT_V1_CHAMPION_TREE_PATH: Path = (
     Path(__file__).resolve().parent / "agents" / "champion_gen3.json"
+)
+
+DEFAULT_V2_CHAMPION_TREE_PATH: Path = (
+    Path(__file__).resolve().parent / "agents" / "champion_v2_gen3.json"
+)
+
+DEFAULT_CHAMPION_TREE_PATH: Path = (
+    DEFAULT_V2_CHAMPION_TREE_PATH
+    if DEFAULT_V2_CHAMPION_TREE_PATH.is_file()
+    else DEFAULT_V1_CHAMPION_TREE_PATH
 )
 
 AgentFactory = Callable[
@@ -123,11 +145,25 @@ def load_trees_from_dir(trees_dir: str | Path) -> dict[BehaviorProfile, ID3Decis
 
 
 def load_default_trees(seed: int = 42) -> dict[BehaviorProfile, ID3DecisionTree]:
-    """Load `agents/champion_gen3.json` as the default tree, or bootstrap gen-0 trees."""
-    if DEFAULT_CHAMPION_TREE_PATH.is_file():
-        champion_tree = ID3DecisionTree.load_json(DEFAULT_CHAMPION_TREE_PATH)
-        return {profile: champion_tree for profile in DEFAULT_PROFILE_ORDER}
+    """Load `agents/champion_v2_gen3.json` (or v1 fallback) as default tree, or bootstrap gen-0 trees."""
+    for candidate_path in (DEFAULT_CHAMPION_TREE_PATH, DEFAULT_V1_CHAMPION_TREE_PATH):
+        if candidate_path.is_file():
+            champion_tree = ID3DecisionTree.load_json(candidate_path)
+            return {profile: champion_tree for profile in DEFAULT_PROFILE_ORDER}
     return bootstrap_default_trees(seed=seed, generation=0)
+
+
+def load_replay_file(replay_path: str | Path, dashboard: Any) -> ReplayMetadata:
+    """Load a JSONL match replay file into a dashboard sink and initialize its layout/config."""
+    text = Path(replay_path).read_text(encoding="utf-8")
+    meta = dashboard.load_replay_jsonl(text)
+    if meta.layout is not None and hasattr(dashboard, "on_match_start"):
+        dashboard.on_match_start(
+            meta.match_id,
+            meta.layout,
+            meta.config or GameConfig(),
+        )
+    return meta
 
 
 class CyberArena:
@@ -184,9 +220,17 @@ class CyberArena:
         planner: PathPlannerProtocol,
         active_trees: Mapping[BehaviorProfile, DecisionTreeProtocol],
         active_factory: AgentFactory | None,
-    ) -> tuple[dict[str, AgentProtocol], dict[str, BehaviorProfile]]:
+        mcts_planner: MCTSPlannerProtocol | None = None,
+        human_input: HumanInputProtocol | None = None,
+        human_agent_id: str | None = None,
+    ) -> tuple[
+        dict[str, AgentProtocol],
+        dict[str, BehaviorProfile],
+        dict[str, DecisionTreeProtocol],
+    ]:
         agents: dict[str, AgentProtocol] = {}
         agent_profiles: dict[str, BehaviorProfile] = {}
+        agent_trees: dict[str, DecisionTreeProtocol] = {}
 
         for idx, aid in enumerate(agent_ids):
             profile = DEFAULT_PROFILE_ORDER[idx % len(DEFAULT_PROFILE_ORDER)]
@@ -196,7 +240,16 @@ class CyberArena:
                 if isinstance(raw_tree, ID3DecisionTree)
                 else raw_tree
             )
-            if active_factory is not None:
+            if human_input is not None and aid == human_agent_id:
+                agent: AgentProtocol = HumanControlledAgent(
+                    agent_id=aid,
+                    profile=profile,
+                    brain=tree,
+                    planner=planner,
+                    human_input=human_input,
+                    config=self._config,
+                )
+            elif active_factory is not None:
                 agent = active_factory(aid, profile, tree, planner, self._config)
             else:
                 agent = BaselineCyberAgent(
@@ -206,9 +259,16 @@ class CyberArena:
                     planner=planner,
                     config=self._config,
                 )
+            if (
+                mcts_planner is not None
+                and hasattr(agent, "set_mcts_planner")
+                and getattr(agent, "mcts_planner", None) is None
+            ):
+                agent.set_mcts_planner(mcts_planner)
             agents[aid] = agent
             agent_profiles[aid] = profile
-        return agents, agent_profiles
+            agent_trees[aid] = tree
+        return agents, agent_profiles, agent_trees
 
     @staticmethod
     def _safe_decide(agent: AgentProtocol, obs: AgentObservation) -> AgentAction:
@@ -232,6 +292,7 @@ class CyberArena:
         actions_by_id: Mapping[str, AgentAction],
         order_book: AuctionOrderBook | None,
         events: tuple[GameEvent, ...],
+        agents: Mapping[str, AgentProtocol] | None = None,
     ) -> TelemetryTick:
         snapshots: list[AgentTelemetrySnapshot] = []
         for state in engine.get_agent_states():
@@ -241,6 +302,12 @@ class CyberArena:
             explored_count = len(engine.get_agent_explored_tiles(aid))
             visible_tiles = (
                 engine.get_agent_visible_tiles(aid) if state.alive else frozenset()
+            )
+            agent_obj = agents.get(aid) if agents is not None else None
+            belief_heatmap: BeliefHeatmap | None = (
+                agent_obj.get_last_belief_heatmap()
+                if (agent_obj is not None and hasattr(agent_obj, "get_last_belief_heatmap"))
+                else None
             )
             snapshots.append(
                 AgentTelemetrySnapshot(
@@ -266,6 +333,7 @@ class CyberArena:
                     id3_trace=action.id3_trace if action is not None else None,
                     explored_count=explored_count,
                     visible_tiles=visible_tiles,
+                    belief_heatmap=belief_heatmap,
                 )
             )
 
@@ -280,6 +348,30 @@ class CyberArena:
             events=events,
         )
 
+    @staticmethod
+    def _export_tree_topologies(
+        agent_trees: Mapping[str, DecisionTreeProtocol],
+        actions_by_id: Mapping[str, AgentAction],
+        turn: int,
+    ) -> dict[str, TreeVisualPayload]:
+        payloads: dict[str, TreeVisualPayload] = {}
+        for aid, tree in agent_trees.items():
+            trace = actions_by_id[aid].id3_trace if aid in actions_by_id else None
+            if hasattr(tree, "export_graph_payload"):
+                payloads[aid] = tree.export_graph_payload(
+                    trace=trace,
+                    agent_id=aid,
+                    turn=turn,
+                )
+            elif isinstance(tree, ID3DecisionTree):
+                payloads[aid] = build_tree_visual_payload(
+                    tree,
+                    trace=trace,
+                    agent_id=aid,
+                    turn=turn,
+                )
+        return payloads
+
     def run_match(
         self,
         match_id: str,
@@ -291,27 +383,60 @@ class CyberArena:
         trees: Mapping[BehaviorProfile, DecisionTreeProtocol] | None = None,
         agent_factory: AgentFactory | None = None,
         extra_sinks: Sequence[TelemetrySinkProtocol] | None = None,
+        human_input: HumanInputProtocol | None = None,
+        human_agent_id: str | None = None,
+        replay_output_path: str | Path | None = None,
+        mcts_planner: MCTSPlannerProtocol | None = None,
     ) -> tuple[MatchSummary, tuple[DecisionLogRecord, ...]]:
         """Execute a complete 4-agent Cyber-Arena match and return (summary, decision_logs)."""
         start_perf = time.perf_counter()
         cfg = self._config
         agent_ids = tuple(f"pacman_{i}" for i in range(cfg.num_agents))
 
+        resolved_human_id: str | None = None
+        if human_input is not None and agent_ids:
+            if human_agent_id is None:
+                resolved_human_id = agent_ids[0]
+            elif human_agent_id == "agent_0" and "agent_0" not in agent_ids:
+                resolved_human_id = agent_ids[0]
+            else:
+                resolved_human_id = human_agent_id
+
         engine = MazeEngine()
         engine.reset(self._layout, cfg, agent_ids, seed=seed)
         market = Auctioneer(cfg, seed=seed)
         planner = PathPlanner()
+        active_mcts = mcts_planner if mcts_planner is not None else MCTSPlanner()
 
         active_trees = trees if trees is not None else self._trees
         active_factory = agent_factory if agent_factory is not None else self._agent_factory
-        agents, agent_profiles = self._create_agents(
-            agent_ids, planner, active_trees, active_factory
+        agents, agent_profiles, agent_trees = self._create_agents(
+            agent_ids,
+            planner,
+            active_trees,
+            active_factory,
+            mcts_planner=active_mcts,
+            human_input=human_input,
+            human_agent_id=resolved_human_id,
         )
 
         sinks = self._resolve_sinks(extra_sinks)
+        tree_sinks = tuple(s for s in sinks if hasattr(s, "set_tree_topologies"))
+        live_rebuild_tree_sinks = tuple(
+            s for s in tree_sinks if not getattr(s, "updates_trees_on_tick", False)
+        )
+        if human_input is not None and resolved_human_id is not None and hasattr(human_input, "set_allowed_human_agents"):
+            human_input.set_allowed_human_agents((resolved_human_id,))
         for sink in sinks:
             sink.on_match_start(match_id, self._layout, cfg)
 
+        if tree_sinks:
+            init_payloads = self._export_tree_topologies(agent_trees, {}, turn=0)
+            if init_payloads:
+                for sink in tree_sinks:
+                    sink.set_tree_topologies(init_payloads)
+
+        replay_frames: list[ReplayFrame] = []
         auctions_won: dict[str, int] = {aid: 0 for aid in agent_ids}
         total_spent: dict[str, float] = {aid: 0.0 for aid in agent_ids}
         last_auction_summary: PublicAuctionSummary | None = None
@@ -481,8 +606,22 @@ class CyberArena:
                     )
                 )
 
+            if cfg.liquidity_tax_rate > 0.0:
+                tax_map = market.compute_liquidity_taxes(
+                    turn=turn,
+                    agent_wallets=engine.get_living_agent_wallets(),
+                )
+                tax_events = engine.apply_liquidity_tax(tax_map) if tax_map else ()
+                turn_tax_collected = round(
+                    sum(float(ev.metadata.get("tax_amount", 0.0)) for ev in tax_events),
+                    6,
+                )
+            else:
+                tax_events = ()
+                turn_tax_collected = 0.0
+
             step_events = engine.step(move_actions)
-            all_events = tuple(auction_events) + tuple(step_events)
+            all_events = tuple(auction_events) + tuple(tax_events) + tuple(step_events)
 
             if collect_decision_logs:
                 for aid, obs in turn_observations.items():
@@ -511,7 +650,17 @@ class CyberArena:
                         )
                     )
 
-            if sinks:
+            if live_rebuild_tree_sinks:
+                turn_payloads = self._export_tree_topologies(
+                    agent_trees,
+                    actions_by_id,
+                    turn=engine.get_turn(),
+                )
+                if turn_payloads:
+                    for sink in live_rebuild_tree_sinks:
+                        sink.set_tree_topologies(turn_payloads)
+
+            if sinks or replay_output_path is not None:
                 tick = self._build_telemetry_tick(
                     match_id=match_id,
                     engine=engine,
@@ -519,9 +668,24 @@ class CyberArena:
                     actions_by_id=actions_by_id,
                     order_book=order_book,
                     events=all_events,
+                    agents=agents,
                 )
                 for sink in sinks:
                     sink.on_tick(tick)
+                if replay_output_path is not None:
+                    replay_frames.append(
+                        ReplayFrame(
+                            match_id=match_id,
+                            turn=tick.turn,
+                            tick=tick,
+                            frame_index=len(replay_frames),
+                            remaining_coin_positions=engine.get_remaining_coins(),
+                            ghost_pressure_tier=engine.get_ghost_pressure_tier(),
+                            liquidity_tax_collected=turn_tax_collected,
+                            timestamp_ms=round((time.perf_counter() - start_perf) * 1000.0, 3),
+                            is_terminal=engine.is_game_over(),
+                        )
+                    )
 
             if step_delay_fn is not None:
                 step_delay_fn()
@@ -627,6 +791,24 @@ class CyberArena:
 
         for sink in sinks:
             sink.on_match_end(summary)
+
+        if replay_output_path is not None:
+            out_path = Path(replay_output_path)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            if replay_frames:
+                replay_frames[-1] = replace(replay_frames[-1], is_terminal=True)
+            meta = ReplayMetadata(
+                match_id=match_id,
+                layout=self._layout,
+                config=cfg,
+                summary=summary,
+                total_frames=len(replay_frames),
+                schema_version="2.0",
+            )
+            jsonl_lines = [dumps_contract(meta)]
+            jsonl_lines.extend(dumps_contract(frame) for frame in replay_frames)
+            jsonl_lines.append(dumps_contract(summary))
+            out_path.write_text("\n".join(jsonl_lines) + "\n", encoding="utf-8")
 
         return summary, tuple(final_logs)
 

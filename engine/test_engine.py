@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import gc
+import math
 import sys
 import time
 from collections import deque
@@ -17,6 +19,7 @@ from core.contracts import (
     GameConfig,
     GhostMode,
     ItemType,
+    MCTSPlannerProtocol,
     MazeEngineProtocol,
     PathPlannerProtocol,
     Position,
@@ -28,10 +31,12 @@ from core.contracts import (
 from engine import (
     DEFAULT_ARENA_LAYOUT,
     DEFAULT_ASCII_MAP,
+    MCTSPlanner,
     MazeEngine,
     PathPlanner,
     parse_ascii_layout,
 )
+from engine.search import _MCTSNode
 
 
 def _make_obs_from_layout(
@@ -82,8 +87,10 @@ def _make_obs_from_layout(
 def test_protocol_conformance() -> None:
     engine = MazeEngine()
     planner = PathPlanner()
+    mcts = MCTSPlanner()
     assert isinstance(engine, MazeEngineProtocol)
     assert isinstance(planner, PathPlannerProtocol)
+    assert isinstance(mcts, MCTSPlannerProtocol)
 
 
 def test_default_arena_layout_properties() -> None:
@@ -642,6 +649,266 @@ def test_simultaneous_power_pellet_collision_order_independence() -> None:
     assert not e1.get_agent_states()[0].alive
     assert e1.is_game_over()
     assert s1["bystander"][0] is True
+
+
+def test_mcts_evasion_belief_avoidance_and_hunt() -> None:
+    mcts = MCTSPlanner()
+    ascii_flee = """
+%%%%%%%
+%.....%
+%.%.%.%
+%.....%
+%%%%%%%
+"""
+    layout = parse_ascii_layout(ascii_flee, "mcts_flee")
+
+    # 1. Evade visible chasing ghost at (1, 3) when Pacman is at (1, 2).
+    obs_evade = _make_obs_from_layout(
+        layout,
+        Position(1, 2),
+        visible_ghosts=(VisibleGhostInfo("g0", Position(1, 3), frightened=False),),
+    )
+    ev_dir_1, ev_path_1 = mcts.mcts_move(obs_evade, simulations=48, rollout_depth=6)
+    ev_dir_2, ev_path_2 = mcts.mcts_move(obs_evade, simulations=48, rollout_depth=6)
+    assert ev_dir_1 == Direction.WEST
+    assert ev_path_1[0] == Position(1, 2)
+    assert ev_path_1[1] == Position(1, 1)
+    # Deterministic across repeated calls without global RNG mutation.
+    assert (ev_dir_1, ev_path_1) == (ev_dir_2, ev_path_2)
+
+    # 2. Avoid high belief_ghost_probs tile even with no visible ghosts.
+    obs_belief = _make_obs_from_layout(layout, Position(1, 2))
+    belief_probs = {Position(1, 3): 0.95, Position(1, 4): 0.50}
+    b_dir, b_path = mcts.mcts_move(
+        obs_belief,
+        simulations=48,
+        rollout_depth=6,
+        belief_ghost_probs=belief_probs,
+    )
+    assert b_dir == Direction.WEST
+    assert b_path[1] == Position(1, 1)
+
+    # 3. Hunt visible frightened ghost when power_pellet_turns > 0 (ignores belief penalty).
+    obs_hunt = _make_obs_from_layout(
+        layout,
+        Position(1, 2),
+        power_pellet_turns=10,
+        visible_ghosts=(VisibleGhostInfo("g0", Position(1, 3), frightened=True),),
+    )
+    h_dir, h_path = mcts.mcts_move(
+        obs_hunt,
+        simulations=48,
+        rollout_depth=6,
+        belief_ghost_probs={Position(1, 3): 0.99},
+    )
+    assert h_dir == Direction.EAST
+    assert h_path[1] == Position(1, 3)
+
+
+def test_mcts_edge_cases_zero_cyclic_gc_and_latency() -> None:
+    mcts = MCTSPlanner()
+    assert "parent" not in _MCTSNode.__slots__
+
+    # Dead agent -> (STOP, ())
+    obs_dead = _make_obs_from_layout(DEFAULT_ARENA_LAYOUT, Position(1, 1), alive=False)
+    assert mcts.mcts_move(obs_dead) == (Direction.STOP, ())
+
+    # Wall position -> (STOP, ())
+    obs_wall = _make_obs_from_layout(DEFAULT_ARENA_LAYOUT, Position(0, 0), alive=True)
+    assert mcts.mcts_move(obs_wall) == (Direction.STOP, ())
+
+    # Trapped single walkable tile -> (STOP, (start,))
+    trapped_layout = parse_ascii_layout("%%%\n%P%\n%%%", "trapped")
+    obs_trapped = _make_obs_from_layout(trapped_layout, Position(1, 1))
+    assert mcts.mcts_move(obs_trapped) == (Direction.STOP, (Position(1, 1),))
+
+    # simulations <= 0 and rollout_depth <= 0 handled gracefully via max(1, ...).
+    obs_open = _make_obs_from_layout(
+        DEFAULT_ARENA_LAYOUT,
+        Position(7, 5),
+        visible_coins=frozenset({Position(7, 6)}),
+    )
+    d_zero, p_zero = mcts.mcts_move(obs_open, simulations=0, rollout_depth=0)
+    assert d_zero in obs_open.legal_directions
+    assert d_zero != Direction.STOP
+    assert p_zero[0] == Position(7, 5)
+    assert p_zero[1] == Position(7, 5).step(d_zero)
+
+    # Zero cyclic garbage check via gc.collect() before/after repeated MCTS calls.
+    obs_heavy = _make_obs_from_layout(
+        DEFAULT_ARENA_LAYOUT,
+        Position(7, 5),
+        sonar_turns=10,
+        visible_coins=DEFAULT_ARENA_LAYOUT.initial_coins,
+        visible_ghosts=(
+            VisibleGhostInfo("g0", Position(7, 6), frightened=False),
+            VisibleGhostInfo("g1", Position(7, 9), frightened=False),
+            VisibleGhostInfo("g2", Position(7, 12), frightened=False),
+        ),
+    )
+    belief_heavy = {Position(7, 6): 0.8, Position(6, 5): 0.2}
+
+    # Warm neighbor cache before latency measurement, then test latency + zero cyclic GC.
+    mcts.mcts_move(obs_heavy, simulations=48, rollout_depth=6, belief_ghost_probs=belief_heavy)
+    gc.collect()
+    t0 = time.perf_counter()
+    for _ in range(5):
+        mv, path = mcts.mcts_move(
+            obs_heavy,
+            simulations=48,
+            rollout_depth=6,
+            belief_ghost_probs=belief_heavy,
+        )
+        assert mv != Direction.STOP
+        assert path[0] == Position(7, 5)
+    avg_ms = ((time.perf_counter() - t0) * 1000.0) / 5.0
+    collected_cycles = gc.collect()
+    assert collected_cycles == 0
+    assert avg_ms < 3.0
+
+
+def test_progressive_ghost_pressure_and_v1_parity() -> None:
+    corridor = """
+%%%%%%%%%%%%%
+%P.........G%
+%%%%%%%%%%%%%
+"""
+    # a0 at (1, 1), ghost at (1, 11) (distance = 10).
+    layout = parse_ascii_layout(corridor, "pressure")
+
+    # 1. ghost_pressure_start_turn=0 -> tier always 0, 1 step per turn.
+    e_off = MazeEngine()
+    e_off.reset(layout, GameConfig(ghost_pressure_start_turn=0, ghost_pressure_interval=2), ["a0"], seed=0)
+    assert e_off.get_ghost_pressure_tier() == 0
+    for _ in range(4):
+        e_off.step({"a0": Direction.STOP})
+        assert e_off.get_ghost_pressure_tier() == 0
+    # Ghost moved 4 steps west from col 11 -> col 7.
+    assert e_off.get_ghost_snapshots()[0].position == Position(1, 7)
+
+    # 2. ghost_pressure_start_turn=2, interval=2 -> extra chase step on turns 2 and 4.
+    e_on = MazeEngine()
+    e_on.reset(layout, GameConfig(ghost_pressure_start_turn=2, ghost_pressure_interval=2), ["a0"], seed=0)
+    assert e_on.get_ghost_pressure_tier() == 0
+
+    e_on.step({"a0": Direction.STOP})  # turn 0 -> 1 step (col 10)
+    assert e_on.get_ghost_pressure_tier() == 0
+    assert e_on.get_ghost_snapshots()[0].position == Position(1, 10)
+
+    e_on.step({"a0": Direction.STOP})  # turn 1 -> 1 step (col 9)
+    assert e_on.get_ghost_pressure_tier() == 1  # now turn == 2
+    assert e_on.get_ghost_snapshots()[0].position == Position(1, 9)
+
+    e_on.step({"a0": Direction.STOP})  # turn 2 (pressure!) -> 2 steps (col 7)
+    assert e_on.get_ghost_pressure_tier() == 1  # now turn == 3
+    assert e_on.get_ghost_snapshots()[0].position == Position(1, 7)
+
+    e_on.step({"a0": Direction.STOP})  # turn 3 -> 1 step (col 6)
+    assert e_on.get_ghost_pressure_tier() == 2  # now turn == 4
+    assert e_on.get_ghost_snapshots()[0].position == Position(1, 6)
+
+    # Scared ghosts under Power Pellet do NOT get extra chase step.
+    e_on.apply_auction_item("a0", ItemType.POWER_PELLET)
+    e_on.step({"a0": Direction.STOP})  # turn 4 (even, scared -> 1 scared step east to col 7)
+    assert e_on.get_ghost_snapshots()[0].position == Position(1, 7)
+
+    # 3. Verify ghost hitting Pacman on 1st step does NOT phase through on 2nd pressure step!
+    hit_map = """
+%%%%%%%
+%P.G..%
+%%%%%%%
+"""
+    # a0 at (1, 1), ghost at (1, 3). Turn 1 (pressure=1): ghost step 1 -> (1, 2), step 2 -> (1, 1) hits a0!
+    # Also test distance 1: a0 at (1, 1), ghost at (1, 2). Step 1 hits (1, 1) -> must stop and hit!
+    close_map = """
+%%%%%%%
+%PG...%
+%%%%%%%
+"""
+    close_layout = parse_ascii_layout(close_map, "close_pressure")
+    e_hit = MazeEngine()
+    e_hit.reset(
+        close_layout,
+        GameConfig(initial_lives=1, ghost_pressure_start_turn=0 + 1, ghost_pressure_interval=1),
+        ["a0"],
+        seed=0,
+    )
+    e_hit.step({"a0": Direction.STOP})  # turn 0: ghost moves to (1,1) -> hits!
+    assert not e_hit.get_agent_states()[0].alive
+
+    # Specifically test pressure turn (turn 1) with ghost 1 tile away after turn 0 or starting at turn 1:
+    # Start a0 at (1,1), ghost at (1,3). Turn 0: ghost moves to (1,2). Turn 1 (pressure!):
+    # step 1 -> (1,1) [hits a0!], must NOT take step 2 past a0!
+    e_hit2 = MazeEngine()
+    e_hit2.reset(
+        parse_ascii_layout(hit_map, "hit_pressure"),
+        GameConfig(initial_lives=1, ghost_pressure_start_turn=1, ghost_pressure_interval=1),
+        ["a0"],
+        seed=0,
+    )
+    e_hit2.step({"a0": Direction.STOP})  # turn 0 -> ghost at (1, 2)
+    assert e_hit2.get_agent_states()[0].alive
+    ev_hit = e_hit2.step({"a0": Direction.STOP})  # turn 1 (pressure!) -> ghost hits (1, 1) on step 1
+    assert any(e.event_type is EventType.AGENT_DIED for e in ev_hit)
+    assert not e_hit2.get_agent_states()[0].alive
+
+
+def test_liquidity_tax_and_anti_cheat_filtering() -> None:
+    tax_map = """
+%%%%%%%%%%%
+%P.......P%
+%%%%%%%%%%%
+"""
+    layout = parse_ascii_layout(tax_map, "tax_privacy")
+    cfg = GameConfig(initial_wallet=100.0, fog_radius=4)
+    engine = MazeEngine()
+    engine.reset(layout, cfg, ["a0", "a1"], seed=0)
+
+    # Validation checks on invalid inputs.
+    with pytest.raises(TypeError):
+        engine.apply_liquidity_tax({"a0": True})  # type: ignore[dict-item]
+    with pytest.raises(ValueError):
+        engine.apply_liquidity_tax({"a0": -5.0})
+    with pytest.raises(ValueError):
+        engine.apply_liquidity_tax({"a0": math.nan})
+    with pytest.raises(ValueError):
+        engine.apply_liquidity_tax({"a0": math.inf})
+
+    # Apply tax to both a0 (capped at wallet if tax > wallet) and a1.
+    tax_events = engine.apply_liquidity_tax({"a0": 15.25, "a1": 150.0})
+    assert len(tax_events) == 2
+    assert tax_events[0].event_type is EventType.LIQUIDITY_TAX_APPLIED
+    assert tax_events[0].agent_id == "a0"
+    assert tax_events[0].metadata["tax_amount"] == 15.25
+    assert tax_events[0].metadata["wallet_after"] == 84.75
+    assert tax_events[1].agent_id == "a1"
+    assert tax_events[1].metadata["tax_amount"] == 100.0
+    assert tax_events[1].metadata["wallet_after"] == 0.0
+    assert engine.get_living_agent_wallets()["a0"] == 84.75
+    assert engine.get_living_agent_wallets()["a1"] == 0.0
+
+    # Verify anti-cheat filtering in build_observation (both normal FoV and SONAR_RADAR active!).
+    engine.apply_auction_item("a0", ItemType.SONAR_RADAR)
+    obs_a0 = engine.build_observation("a0", None, 25.0)
+    a0_tax_evs = [e for e in obs_a0.recent_events if e.event_type is EventType.LIQUIDITY_TAX_APPLIED]
+    assert len(a0_tax_evs) == 1
+    assert a0_tax_evs[0].agent_id == "a0"
+    assert a0_tax_evs[0].metadata["tax_amount"] == 15.25
+
+    obs_a1 = engine.build_observation("a1", None, 25.0)
+    a1_tax_evs = [e for e in obs_a1.recent_events if e.event_type is EventType.LIQUIDITY_TAX_APPLIED]
+    assert len(a1_tax_evs) == 1
+    assert a1_tax_evs[0].agent_id == "a1"
+    assert a1_tax_evs[0].metadata["tax_amount"] == 100.0
+
+    # After step(), _last_events retains the events; verify rival tax still NEVER leaks!
+    engine.step({"a0": Direction.STOP, "a1": Direction.STOP})
+    obs_a0_after = engine.build_observation("a0", None, 25.0)
+    assert all(
+        e.agent_id == "a0"
+        for e in obs_a0_after.recent_events
+        if e.event_type is EventType.LIQUIDITY_TAX_APPLIED
+    )
 
 
 def test_ast_import_isolation() -> None:

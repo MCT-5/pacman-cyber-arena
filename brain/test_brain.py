@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import math
 import sys
 from pathlib import Path
@@ -25,7 +26,11 @@ from core.contracts import (
     ItemType,
     LifeStatusBucket,
     MatchSummary,
+    TreeVisualEdge,
+    TreeVisualNode,
+    TreeVisualPayload,
     WealthTierBucket,
+    dumps_contract,
 )
 
 import brain
@@ -33,6 +38,7 @@ from brain import (
     EvolutionPipeline,
     ID3DecisionTree,
     ID3Node,
+    build_tree_visual_payload,
     discretize_continuous,
     discretize_series,
     generate_synthetic_dataset,
@@ -67,6 +73,7 @@ def test_package_reexports_and_protocols() -> None:
     expected = {
         "ID3Node",
         "ID3DecisionTree",
+        "build_tree_visual_payload",
         "EvolutionPipeline",
         "generate_synthetic_dataset",
         "shannon_entropy",
@@ -329,6 +336,167 @@ def test_id3_serialization_and_exports(tmp_path: Path) -> None:
     assert mermaid_out.startswith("flowchart TD")
     assert "-->|" in mermaid_out
     assert "N0[" in mermaid_out
+
+
+def test_tree_visual_payload_topology_and_traces() -> None:
+    with pytest.raises(RuntimeError):
+        ID3DecisionTree().export_graph_payload()
+    with pytest.raises(RuntimeError):
+        build_tree_visual_payload(ID3DecisionTree())
+
+    # Multi-level tree:
+    # Root splits on ghost_distance (CRITICAL -> leaf, SAFE -> splits on fog_uncertainty).
+    # Unseen branch NEAR at root, and unseen branch HIGH inside SAFE (Wait: include LOW and MEDIUM-like?
+    # Let's omit NEAR at root, and inside SAFE include LOW vs HIGH, or omit HIGH inside a depth-1 node).
+    samples = [
+        (_fv(ghost=GhostDistanceBucket.CRITICAL, life=LifeStatusBucket.LOW, fog=FogUncertaintyBucket.LOW), DecisionClass.FLEE_MINIMAX),
+        (_fv(ghost=GhostDistanceBucket.CRITICAL, life=LifeStatusBucket.HEALTHY, fog=FogUncertaintyBucket.HIGH), DecisionClass.FLEE_MINIMAX),
+        (_fv(ghost=GhostDistanceBucket.SAFE, life=LifeStatusBucket.LOW, fog=FogUncertaintyBucket.LOW), DecisionClass.CONSERVATIVE_BID),
+        (_fv(ghost=GhostDistanceBucket.SAFE, life=LifeStatusBucket.HEALTHY, fog=FogUncertaintyBucket.LOW), DecisionClass.EXPLORE_ASTAR),
+        (_fv(ghost=GhostDistanceBucket.SAFE, life=LifeStatusBucket.HEALTHY, fog=FogUncertaintyBucket.LOW), DecisionClass.EXPLORE_ASTAR),
+    ]
+    tree = ID3DecisionTree(
+        tree_id="vis_tree",
+        generation=4,
+        profile=BehaviorProfile.SURVIVOR,
+    ).fit(samples, max_depth=5)
+    assert tree.root is not None
+
+    # 1. trace=None: all inactive, valid normalized coordinates in [0.05, 0.95]
+    base_payload = tree.export_graph_payload(trace=None, agent_id="pacman_0", turn=12)
+    assert base_payload == build_tree_visual_payload(tree, None, agent_id="pacman_0", turn=12)
+    assert isinstance(base_payload, TreeVisualPayload)
+    assert base_payload.tree_id == "vis_tree"
+    assert base_payload.generation == 4
+    assert base_payload.profile is BehaviorProfile.SURVIVOR
+    assert base_payload.root_id == tree.root.node_id
+    assert base_payload.agent_id == "pacman_0"
+    assert base_payload.turn == 12
+    assert base_payload.active_node_ids == ()
+    assert base_payload.active_edge_keys == ()
+    assert base_payload.predicted_class is None
+    assert base_payload.confidence == 0.0
+    assert base_payload.node_count == len(base_payload.nodes)
+    assert base_payload.max_depth == 2
+
+    for node in base_payload.nodes:
+        assert isinstance(node, TreeVisualNode)
+        assert not node.active
+        assert 0.05 <= node.x <= 0.95
+        assert 0.05 <= node.y <= 0.95
+        assert 0.0 <= node.x <= 1.0
+        assert 0.0 <= node.y <= 1.0
+        expected_y = round(0.1 + 0.8 * (node.depth / max(1, base_payload.max_depth)), 6)
+        assert node.y == pytest.approx(expected_y)
+
+    leaf_xs = [n.x for n in base_payload.nodes if n.is_leaf]
+    assert len(leaf_xs) >= 2
+    assert leaf_xs == sorted(leaf_xs)
+    assert len(set(leaf_xs)) == len(leaf_xs)
+
+    for edge in base_payload.edges:
+        assert isinstance(edge, TreeVisualEdge)
+        assert not edge.active
+        assert edge.edge_key == f"{edge.source_id}->{edge.target_id}"
+
+    # 2. Normal 2-step root-to-leaf traced prediction
+    fv_leaf = _fv(ghost=GhostDistanceBucket.SAFE, life=LifeStatusBucket.HEALTHY, fog=FogUncertaintyBucket.LOW)
+    trace = tree.predict(fv_leaf)
+    assert len(trace.steps) == 2
+    assert trace.predicted_class is DecisionClass.EXPLORE_ASTAR
+
+    traced_payload = tree.export_graph_payload(trace, agent_id="pacman_1", turn=25)
+    safe_node = tree.root.children[GhostDistanceBucket.SAFE.value]
+    healthy_leaf = safe_node.children[LifeStatusBucket.HEALTHY.value]
+    expected_nodes = (tree.root.node_id, safe_node.node_id, healthy_leaf.node_id)
+    expected_edges = (
+        f"{tree.root.node_id}->{safe_node.node_id}",
+        f"{safe_node.node_id}->{healthy_leaf.node_id}",
+    )
+    assert traced_payload.active_node_ids == expected_nodes
+    assert traced_payload.active_edge_keys == expected_edges
+    assert traced_payload.predicted_class is DecisionClass.EXPLORE_ASTAR
+    assert traced_payload.confidence == pytest.approx(trace.confidence)
+    assert traced_payload.agent_id == "pacman_1"
+    assert traced_payload.turn == 25
+
+    for node in traced_payload.nodes:
+        assert node.active == (node.node_id in expected_nodes)
+    for edge in traced_payload.edges:
+        assert edge.active == (edge.edge_key in expected_edges)
+
+    # 3. FALLBACK unseen branch trace at root (NEAR unseen)
+    fallback_trace = tree.predict(_fv(ghost=GhostDistanceBucket.NEAR))
+    assert fallback_trace.steps[-1].branch_taken == "FALLBACK"
+    fb_payload = build_tree_visual_payload(tree, fallback_trace, agent_id="pacman_2", turn=30)
+    assert fb_payload.active_node_ids == (tree.root.node_id,)
+    assert fb_payload.active_edge_keys == ()
+    assert fb_payload.predicted_class is fallback_trace.predicted_class
+    assert fb_payload.confidence == pytest.approx(fallback_trace.confidence)
+    assert sum(1 for n in fb_payload.nodes if n.active) == 1
+    assert all(not e.active for e in fb_payload.edges)
+
+    # 3b. FALLBACK unseen branch trace at depth 1 (root -> SAFE -> FALLBACK on wealth_tier=MEDIUM)
+    mid_fb_samples = [
+        (_fv(ghost=GhostDistanceBucket.CRITICAL, wealth=WealthTierBucket.POOR), DecisionClass.FLEE_MINIMAX),
+        (_fv(ghost=GhostDistanceBucket.CRITICAL, wealth=WealthTierBucket.RICH), DecisionClass.FLEE_MINIMAX),
+        (_fv(ghost=GhostDistanceBucket.SAFE, wealth=WealthTierBucket.POOR), DecisionClass.CONSERVATIVE_BID),
+        (_fv(ghost=GhostDistanceBucket.SAFE, wealth=WealthTierBucket.RICH), DecisionClass.AGGRESSIVE_BID),
+        (_fv(ghost=GhostDistanceBucket.SAFE, wealth=WealthTierBucket.RICH), DecisionClass.AGGRESSIVE_BID),
+    ]
+    mid_tree = ID3DecisionTree(tree_id="mid_fb").fit(mid_fb_samples, max_depth=5)
+    assert mid_tree.root is not None
+    mid_safe = mid_tree.root.children[GhostDistanceBucket.SAFE.value]
+    mid_fb_trace = mid_tree.predict(_fv(ghost=GhostDistanceBucket.SAFE, wealth=WealthTierBucket.MEDIUM))
+    assert len(mid_fb_trace.steps) == 2
+    assert mid_fb_trace.steps[0].branch_taken == GhostDistanceBucket.SAFE.value
+    assert mid_fb_trace.steps[1].branch_taken == "FALLBACK"
+    mid_fb_payload = mid_tree.export_graph_payload(mid_fb_trace)
+    assert mid_fb_payload.active_node_ids == (mid_tree.root.node_id, mid_safe.node_id)
+    assert mid_fb_payload.active_edge_keys == (f"{mid_tree.root.node_id}->{mid_safe.node_id}",)
+    assert mid_fb_payload.predicted_class is DecisionClass.AGGRESSIVE_BID
+    for node in mid_fb_payload.nodes:
+        assert node.active == (node.node_id in (mid_tree.root.node_id, mid_safe.node_id))
+    for edge in mid_fb_payload.edges:
+        assert edge.active == (edge.edge_key == f"{mid_tree.root.node_id}->{mid_safe.node_id}")
+
+    # 4. Stump tree (max_depth=0): single node, empty steps trace
+    stump = ID3DecisionTree(tree_id="stump").fit(samples, max_depth=0)
+    stump_trace = stump.predict(fv_leaf)
+    stump_payload = stump.export_graph_payload(stump_trace)
+    assert stump_payload.max_depth == 0
+    assert stump_payload.node_count == 1
+    assert stump_payload.active_node_ids == (0,)
+    assert stump_payload.active_edge_keys == ()
+    assert stump_payload.nodes[0].x == pytest.approx(0.5)
+    assert stump_payload.nodes[0].y == pytest.approx(0.1)
+    assert stump_payload.nodes[0].active is True
+
+    # 5. dumps_contract JSON round-trip
+    raw_json = dumps_contract(traced_payload)
+    decoded = json.loads(raw_json)
+    assert decoded["tree_id"] == "vis_tree"
+    assert decoded["generation"] == 4
+    assert decoded["profile"] == BehaviorProfile.SURVIVOR.value
+
+    # 6. Zero cyclic GC references when building visual payloads
+    import gc
+
+    gc.disable()
+    gc.collect()
+    payload_gc = tree.export_graph_payload(trace=trace, agent_id="pacman_0", turn=10)
+    del payload_gc
+    collected = gc.collect()
+    gc.enable()
+    assert collected == 0
+    assert decoded["active_node_ids"] == list(expected_nodes)
+    assert decoded["active_edge_keys"] == list(expected_edges)
+    assert decoded["predicted_class"] == DecisionClass.EXPLORE_ASTAR.value
+    assert decoded["confidence"] == pytest.approx(trace.confidence)
+    assert decoded["agent_id"] == "pacman_1"
+    assert decoded["turn"] == 25
+    assert len(decoded["nodes"]) == traced_payload.node_count
+    assert len(decoded["edges"]) == len(traced_payload.edges)
 
 
 # =============================================================================

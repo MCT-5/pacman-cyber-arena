@@ -7,6 +7,7 @@ import random
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import replace
+from types import MappingProxyType
 
 from core.contracts import (
     AuctionLot,
@@ -24,6 +25,7 @@ from core.contracts import (
 from market.inflation import (
     compute_dynamic_reserve_price,
     compute_inflation_multiplier,
+    compute_turn_liquidity_taxes,
 )
 
 _ALL_ITEMS: tuple[ItemType, ...] = (
@@ -108,6 +110,16 @@ class Auctioneer:
         """Compute dynamic reserve price adjusted for current money supply."""
         return compute_dynamic_reserve_price(
             item_type, total_money_supply, self._config
+        )
+
+    def compute_liquidity_taxes(
+        self,
+        turn: int,
+        agent_wallets: Mapping[str, float],
+    ) -> MappingProxyType[str, float]:
+        """Compute progressive idle-liquidity taxes for the current turn."""
+        return MappingProxyType(
+            compute_turn_liquidity_taxes(turn, agent_wallets, self._config)
         )
 
     def _select_item(self, trigger: AuctionTrigger) -> ItemType:

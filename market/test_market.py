@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import ast
+import dataclasses
 import math
 import sys
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
@@ -18,13 +20,16 @@ from core.contracts import (
     ITEM_CATALOG,
     ItemType,
     MarketProtocol,
+    PublicAuctionState,
     dumps_contract,
 )
 from market import (
     Auctioneer,
     ItemEffectTracker,
     compute_dynamic_reserve_price,
+    compute_idle_liquidity_tax,
     compute_inflation_multiplier,
+    compute_turn_liquidity_taxes,
 )
 
 
@@ -598,4 +603,177 @@ def test_dutch_one_tick_and_zero_bid_rejection() -> None:
     ob, res = auc.step_auction(turn=60, agent_wallets={"a": 100.0})
     assert res is not None and res.winner_id == "a"
     assert res.clearing_price == p2.reserve_price
+
+
+# =============================================================================
+# v2.0 Idle-Liquidity Tax Tests
+# =============================================================================
+
+
+def test_idle_liquidity_tax_disabled_and_threshold() -> None:
+    # v1.0 default liquidity_tax_rate == 0.0 -> always 0.0
+    default_cfg = _make_config()
+    assert default_cfg.liquidity_tax_rate == 0.0
+    assert compute_idle_liquidity_tax(0.0, default_cfg) == 0.0
+    assert compute_idle_liquidity_tax(500.0, default_cfg) == 0.0
+
+    # Enabled tax: at or below threshold -> 0.0
+    cfg = _make_config(
+        liquidity_tax_threshold=80.0,
+        liquidity_tax_rate=0.10,
+        liquidity_tax_max_rate=0.25,
+    )
+    assert compute_idle_liquidity_tax(0.0, cfg) == 0.0
+    assert compute_idle_liquidity_tax(79.99, cfg) == 0.0
+    assert compute_idle_liquidity_tax(80.0, cfg) == 0.0
+
+
+def test_idle_liquidity_tax_progressive_scaling_and_caps() -> None:
+    cfg = _make_config(
+        liquidity_tax_threshold=80.0,
+        liquidity_tax_rate=0.10,
+        liquidity_tax_max_rate=0.25,
+    )
+    # Excess = 20.0 -> effective_rate = 0.10 * (1 + 20/80) = 0.125 -> tax = 2.5
+    assert compute_idle_liquidity_tax(100.0, cfg) == pytest.approx(2.5)
+    # Excess = 80.0 -> effective_rate = 0.10 * (1 + 80/80) = 0.20 -> tax = 16.0
+    assert compute_idle_liquidity_tax(160.0, cfg) == pytest.approx(16.0)
+    # Excess = 200.0 -> progress factor capped at 1.5 -> 0.10 * 2.5 = 0.25 -> tax = 50.0
+    assert compute_idle_liquidity_tax(280.0, cfg) == pytest.approx(50.0)
+
+    # Capped by liquidity_tax_max_rate when base rate * (1 + 1.5) exceeds max_rate
+    capped_cfg = _make_config(
+        liquidity_tax_threshold=100.0,
+        liquidity_tax_rate=0.20,
+        liquidity_tax_max_rate=0.25,
+    )
+    # Excess = 200.0 -> uncapped rate = 0.20 * 2.5 = 0.50 -> capped at 0.25 -> tax = 50.0
+    assert compute_idle_liquidity_tax(300.0, capped_cfg) == pytest.approx(50.0)
+
+    # Capped at excess when round(..., 2) rounds above tiny excess
+    tiny_excess_cfg = _make_config(
+        liquidity_tax_threshold=10.0,
+        liquidity_tax_rate=0.90,
+        liquidity_tax_max_rate=0.90,
+    )
+    # Excess = 0.006 -> round(0.006 * 0.90, 2) = 0.01 > 0.006 -> clamped to 0.006
+    assert compute_idle_liquidity_tax(10.006, tiny_excess_cfg) == pytest.approx(0.006)
+
+    # Zero threshold uses max(1.0, 0.0) = 1.0 safely without division by zero
+    zero_thresh_cfg = _make_config(
+        liquidity_tax_threshold=0.0,
+        liquidity_tax_rate=0.10,
+        liquidity_tax_max_rate=0.25,
+    )
+    # Excess = 10.0 -> rate = min(0.25, 0.10 * (1 + 1.5)) = 0.25 -> tax = 2.5
+    assert compute_idle_liquidity_tax(10.0, zero_thresh_cfg) == pytest.approx(2.5)
+
+
+def test_idle_liquidity_tax_validation() -> None:
+    cfg = _make_config(liquidity_tax_rate=0.10)
+    with pytest.raises(ValueError):
+        compute_idle_liquidity_tax(-0.01, cfg)
+    with pytest.raises(ValueError):
+        compute_idle_liquidity_tax(math.nan, cfg)
+    with pytest.raises(ValueError):
+        compute_idle_liquidity_tax(math.inf, cfg)
+    with pytest.raises(ValueError):
+        compute_idle_liquidity_tax(-math.inf, cfg)
+    with pytest.raises(TypeError):
+        compute_idle_liquidity_tax(True, cfg)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        compute_idle_liquidity_tax("100", cfg)  # type: ignore[arg-type]
+
+
+def test_turn_liquidity_taxes_intervals_and_validation() -> None:
+    cfg = _make_config(
+        liquidity_tax_threshold=80.0,
+        liquidity_tax_rate=0.10,
+        liquidity_tax_max_rate=0.25,
+        liquidity_tax_interval=10,
+    )
+    wallets = {"p1": 50.0, "p2": 80.0, "p3": 100.0, "p4": 160.0}
+
+    # Turn 0 and non-interval turns return empty dict
+    assert compute_turn_liquidity_taxes(0, wallets, cfg) == {}
+    assert compute_turn_liquidity_taxes(1, wallets, cfg) == {}
+    assert compute_turn_liquidity_taxes(9, wallets, cfg) == {}
+
+    # v1.0 default rate=0.0 returns empty dict even on interval turn
+    assert compute_turn_liquidity_taxes(10, wallets, _make_config()) == {}
+
+    # Interval turn fires and omits agents with zero tax
+    taxes = compute_turn_liquidity_taxes(10, wallets, cfg)
+    assert taxes == {"p3": pytest.approx(2.5), "p4": pytest.approx(16.0)}
+    assert "p1" not in taxes
+    assert "p2" not in taxes
+
+    # liquidity_tax_interval == 0 falls back to max(1, 0) == 1 (fires every turn > 0)
+    every_turn_cfg = _make_config(
+        liquidity_tax_threshold=80.0,
+        liquidity_tax_rate=0.10,
+        liquidity_tax_max_rate=0.25,
+        liquidity_tax_interval=0,
+    )
+    assert compute_turn_liquidity_taxes(0, wallets, every_turn_cfg) == {}
+    assert compute_turn_liquidity_taxes(3, wallets, every_turn_cfg) == {
+        "p3": pytest.approx(2.5),
+        "p4": pytest.approx(16.0),
+    }
+
+    # Turn validation
+    with pytest.raises(TypeError):
+        compute_turn_liquidity_taxes(True, wallets, cfg)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        compute_turn_liquidity_taxes(-1, wallets, cfg)
+
+    # Invalid wallet on active tax turn raises
+    with pytest.raises(ValueError):
+        compute_turn_liquidity_taxes(10, {"p1": math.nan}, cfg)
+    with pytest.raises(ValueError):
+        compute_turn_liquidity_taxes(10, {"p1": -5.0}, cfg)
+    with pytest.raises(TypeError):
+        compute_turn_liquidity_taxes(10, {"p1": False}, cfg)  # type: ignore[dict-item]
+
+
+def test_auctioneer_compute_liquidity_taxes_privacy_and_proxy() -> None:
+    cfg = _make_config(
+        auction_interval=30,
+        liquidity_tax_threshold=80.0,
+        liquidity_tax_rate=0.10,
+        liquidity_tax_max_rate=0.25,
+        liquidity_tax_interval=10,
+    )
+    auc = Auctioneer(cfg, seed=13)
+    assert isinstance(auc, MarketProtocol)
+
+    wallets = {"p1": 60.0, "p2": 100.0, "p3": 280.0}
+
+    # Turn 0 -> empty MappingProxyType
+    t0 = auc.compute_liquidity_taxes(0, wallets)
+    assert isinstance(t0, MappingProxyType)
+    assert dict(t0) == {}
+
+    # Turn 10 -> immutable MappingProxyType with expected taxes
+    t10 = auc.compute_liquidity_taxes(10, wallets)
+    assert isinstance(t10, MappingProxyType)
+    assert dict(t10) == {"p2": pytest.approx(2.5), "p3": pytest.approx(50.0)}
+    with pytest.raises(TypeError):
+        t10["p2"] = 0.0  # type: ignore[index]
+
+    # Public state must never leak rival wallets or private tax data
+    assert auc.get_public_state() is None
+    pub = auc.maybe_open_auction(turn=30, total_money_supply=440.0)
+    assert pub is not None
+    assert isinstance(pub, PublicAuctionState)
+    t30 = auc.compute_liquidity_taxes(30, wallets)
+    assert dict(t30) == {"p2": pytest.approx(2.5), "p3": pytest.approx(50.0)}
+
+    pub_after = auc.get_public_state()
+    assert pub_after == pub
+    pub_fields = {f.name for f in dataclasses.fields(PublicAuctionState)}
+    assert pub_fields.isdisjoint({"wallets", "agent_wallets", "taxes", "liquidity_tax"})
+    pub_json = dumps_contract(pub_after)
+    assert "p2" not in pub_json
+    assert "p3" not in pub_json
 
