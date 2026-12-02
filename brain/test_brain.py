@@ -362,7 +362,7 @@ def test_tree_visual_payload_topology_and_traces() -> None:
     ).fit(samples, max_depth=5)
     assert tree.root is not None
 
-    # 1. trace=None: all inactive, valid normalized coordinates in [0.05, 0.95]
+    # 1. trace=None: all inactive, valid normalized coordinates in [0.03, 0.97]
     base_payload = tree.export_graph_payload(trace=None, agent_id="pacman_0", turn=12)
     assert base_payload == build_tree_visual_payload(tree, None, agent_id="pacman_0", turn=12)
     assert isinstance(base_payload, TreeVisualPayload)
@@ -382,7 +382,7 @@ def test_tree_visual_payload_topology_and_traces() -> None:
     for node in base_payload.nodes:
         assert isinstance(node, TreeVisualNode)
         assert not node.active
-        assert 0.05 <= node.x <= 0.95
+        assert 0.03 <= node.x <= 0.97
         assert 0.05 <= node.y <= 0.95
         assert 0.0 <= node.x <= 1.0
         assert 0.0 <= node.y <= 1.0
@@ -497,6 +497,128 @@ def test_tree_visual_payload_topology_and_traces() -> None:
     assert decoded["turn"] == 25
     assert len(decoded["nodes"]) == traced_payload.node_count
     assert len(decoded["edges"]) == len(traced_payload.edges)
+
+
+def test_tree_visual_payload_tidy_layout_non_overlapping_separation() -> None:
+    import gc
+
+    def _assert_tidy_invariants(tree: ID3DecisionTree) -> TreeVisualPayload:
+        gc.disable()
+        gc.collect()
+        payload = tree.export_graph_payload()
+        collected = gc.collect()
+        gc.enable()
+        assert collected == 0
+
+        leaves = [n for n in payload.nodes if n.is_leaf]
+        leaf_count = len(leaves)
+        assert leaf_count >= 2
+
+        leaf_xs = [n.x for n in leaves]
+        assert leaf_xs == sorted(leaf_xs)
+        assert len(set(leaf_xs)) == len(leaf_xs)
+
+        by_depth: dict[int, list[TreeVisualNode]] = {}
+        nodes_by_id: dict[int, TreeVisualNode] = {}
+        children_by_parent: dict[int, list[TreeVisualNode]] = {}
+        for node in payload.nodes:
+            assert 0.03 <= node.x <= 0.97
+            assert 0.0 <= node.y <= 1.0
+            by_depth.setdefault(node.depth, []).append(node)
+            nodes_by_id[node.node_id] = node
+            if node.parent_id is not None:
+                children_by_parent.setdefault(node.parent_id, []).append(node)
+
+        min_norm_sep = 0.94 / max(1, leaf_count - 1)
+        min_safe_sep = 1.0 / (leaf_count + 4)
+        canvas_w = max(900, leaf_count * 135)
+        pad_x = 80.0
+        box_w = 122.0
+
+        for level_nodes in by_depth.values():
+            ordered = sorted(level_nodes, key=lambda n: n.x)
+            for idx in range(len(ordered) - 1):
+                dx = ordered[idx + 1].x - ordered[idx].x
+                assert dx >= min_norm_sep - 1e-6
+                assert dx >= min_safe_sep - 1e-6
+                assert dx * canvas_w > box_w
+                assert (dx / 0.94) * (canvas_w - 2.0 * pad_x) > box_w
+
+        for parent_id, children in children_by_parent.items():
+            parent_node = nodes_by_id[parent_id]
+            min_child_x = min(c.x for c in children)
+            max_child_x = max(c.x for c in children)
+            assert parent_node.x == pytest.approx((min_child_x + max_child_x) / 2.0, abs=1e-5)
+
+        return payload
+
+    # 1. Small multi-depth asymmetric tree (depth 3)
+    small_samples = [
+        (_fv(ghost=GhostDistanceBucket.CRITICAL, life=LifeStatusBucket.LOW), DecisionClass.FLEE_MINIMAX),
+        (_fv(ghost=GhostDistanceBucket.CRITICAL, life=LifeStatusBucket.HEALTHY), DecisionClass.HUNT_POWER),
+        (_fv(ghost=GhostDistanceBucket.NEAR, life=LifeStatusBucket.LOW), DecisionClass.FLEE_MINIMAX),
+        (_fv(ghost=GhostDistanceBucket.NEAR, life=LifeStatusBucket.HEALTHY, wealth=WealthTierBucket.POOR), DecisionClass.EXPLORE_ASTAR),
+        (_fv(ghost=GhostDistanceBucket.NEAR, life=LifeStatusBucket.HEALTHY, wealth=WealthTierBucket.RICH), DecisionClass.AGGRESSIVE_BID),
+        (_fv(ghost=GhostDistanceBucket.SAFE), DecisionClass.EXPLORE_ASTAR),
+    ]
+    small_tree = ID3DecisionTree(tree_id="small_tidy").fit(small_samples, max_depth=5)
+    small_payload = _assert_tidy_invariants(small_tree)
+    assert small_payload.max_depth == 3
+
+    # 2. Constructed depth-5 tree with 25-36 leaves (both siblings and cousins across depths)
+    def _label_depth5(fv: FeatureVector) -> DecisionClass:
+        if fv.ghost_distance is GhostDistanceBucket.CRITICAL:
+            if fv.life_status is LifeStatusBucket.LOW:
+                return DecisionClass.FLEE_MINIMAX
+            if fv.wealth_tier is WealthTierBucket.POOR:
+                return DecisionClass.FLEE_MINIMAX
+            if fv.wealth_tier is WealthTierBucket.MEDIUM:
+                return DecisionClass.HUNT_POWER if fv.fog_uncertainty is FogUncertaintyBucket.HIGH else DecisionClass.FLEE_MINIMAX
+            if fv.auction_item_type is ItemCategory.NONE:
+                return DecisionClass.HUNT_POWER if fv.fog_uncertainty is FogUncertaintyBucket.LOW else DecisionClass.FLEE_MINIMAX
+            if fv.auction_item_type is ItemCategory.OFFENSIVE:
+                return DecisionClass.AGGRESSIVE_BID if fv.fog_uncertainty is FogUncertaintyBucket.LOW else DecisionClass.HUNT_POWER
+            if fv.auction_item_type is ItemCategory.SURVIVAL:
+                return DecisionClass.CONSERVATIVE_BID if fv.fog_uncertainty is FogUncertaintyBucket.LOW else DecisionClass.FLEE_MINIMAX
+            return DecisionClass.EXPLORE_ASTAR if fv.fog_uncertainty is FogUncertaintyBucket.LOW else DecisionClass.CONSERVATIVE_BID
+
+        if fv.ghost_distance is GhostDistanceBucket.NEAR:
+            if fv.life_status is LifeStatusBucket.LOW:
+                return DecisionClass.CONSERVATIVE_BID if fv.wealth_tier is WealthTierBucket.RICH else DecisionClass.FLEE_MINIMAX
+            if fv.wealth_tier is WealthTierBucket.POOR:
+                return DecisionClass.EXPLORE_ASTAR
+            if fv.wealth_tier is WealthTierBucket.MEDIUM:
+                return DecisionClass.EXPLORE_ASTAR if fv.auction_item_type is ItemCategory.NONE else DecisionClass.CONSERVATIVE_BID
+            if fv.auction_item_type in (ItemCategory.OFFENSIVE, ItemCategory.SURVIVAL):
+                return DecisionClass.AGGRESSIVE_BID
+            return DecisionClass.HUNT_POWER if fv.fog_uncertainty is FogUncertaintyBucket.HIGH else DecisionClass.EXPLORE_ASTAR
+
+        if fv.wealth_tier is WealthTierBucket.POOR:
+            return DecisionClass.EXPLORE_ASTAR
+        if fv.wealth_tier is WealthTierBucket.MEDIUM:
+            return DecisionClass.CONSERVATIVE_BID
+        if fv.auction_item_type is ItemCategory.NONE:
+            return DecisionClass.HUNT_POWER if fv.life_status is LifeStatusBucket.HEALTHY else DecisionClass.EXPLORE_ASTAR
+        return DecisionClass.AGGRESSIVE_BID
+
+    deep_samples: list[tuple[FeatureVector, DecisionClass]] = []
+    for ghost in GhostDistanceBucket:
+        for life in LifeStatusBucket:
+            for wealth in WealthTierBucket:
+                for auction in ItemCategory:
+                    for fog in FogUncertaintyBucket:
+                        fv = _fv(ghost=ghost, life=life, wealth=wealth, auction=auction, fog=fog)
+                        deep_samples.append((fv, _label_depth5(fv)))
+
+    deep_tree = ID3DecisionTree(
+        tree_id="deep_tidy_d5",
+        generation=3,
+        profile=BehaviorProfile.PREDATOR,
+    ).fit(deep_samples, max_depth=5, min_samples_split=2, min_gain=0.0)
+    deep_payload = _assert_tidy_invariants(deep_tree)
+    deep_leaf_count = sum(1 for n in deep_payload.nodes if n.is_leaf)
+    assert deep_payload.max_depth == 5
+    assert 25 <= deep_leaf_count <= 36
 
 
 # =============================================================================

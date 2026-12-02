@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 import ast
+import gc
+import io
 import json
+import re
+import shutil
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -23,9 +29,11 @@ from core.contracts import (
     DecisionLogRecord,
     DecisionStepTrace,
     Direction,
+    EventType,
     FeatureVector,
     FogUncertaintyBucket,
     GameConfig,
+    GameEvent,
     GhostDistanceBucket,
     GhostMode,
     GhostTelemetrySnapshot,
@@ -47,6 +55,7 @@ from core.contracts import (
     TreeVisualPayload,
     WealthTierBucket,
     dumps_contract,
+    to_json_dict,
 )
 from telemetry import (
     AnalyticsEngine,
@@ -58,6 +67,7 @@ from telemetry import (
     compute_item_roi,
     compute_win_rates_by_generation,
 )
+from telemetry.dashboard import _serialize_tick_fast
 
 
 def _sample_layout() -> StaticMazeLayout:
@@ -828,6 +838,14 @@ def test_dashboard_trees_and_belief_heatmap() -> None:
     assert "Human Controls" in html_text
     assert "toggle-heatmap" in html_text
     assert "id3-tree-svg" in html_text
+    assert "tree-viewport" in html_text
+    assert "tree-toolbar" in html_text
+    assert "btn-tree-reset" in html_text
+    assert "btn-tree-zoom-in" in html_text
+    assert "btn-tree-zoom-out" in html_text
+    assert "toggle-tree-focus" in html_text
+    assert "tree-zoom-label" in html_text
+    assert "tree-active-glow" in html_text
     assert "replay-slider" in html_text
     assert "/api/human/move" in html_text
     assert "/api/human/bid" in html_text
@@ -937,15 +955,34 @@ def test_dashboard_replay_loader_and_endpoints() -> None:
     assert client.get("/api/replay/frame/0").get_json()["tick"]["turn"] == 3
 
 
-def test_dashboard_security_and_edge_hardening() -> None:
+def test_dashboard_security_and_edge_hardening(tmp_path: Path) -> None:
     server = DashboardServer(max_replay_bytes=4096, max_pending_agents=4)
     app = server.create_app()
     client = app.test_client()
 
-    # 1. HTML dashboard uses DOM nodes (textContent / replaceChildren), zero raw innerHTML assignments
+    # 1. HTML dashboard uses DOM nodes (textContent / replaceChildren), zero unsafe HTML/eval sinks
     html = client.get("/").get_data(as_text=True)
     assert ".innerHTML" not in html
+    assert ".outerHTML" not in html
+    assert "insertAdjacentHTML" not in html
+    assert "document.write" not in html
+    assert "eval(" not in html
     assert "/api/replay/meta" in html
+
+    # Verify extracted <script> parses cleanly with Node.js syntax check when available
+    script_match = re.search(r"<script>(.*)</script>", html, flags=re.DOTALL)
+    assert script_match is not None
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        js_path = tmp_path / "dashboard.js"
+        js_path.write_text(script_match.group(1), encoding="utf-8")
+        res_node = subprocess.run(
+            [node_bin, "--check", str(js_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_node.returncode == 0, f"JS syntax check failed: {res_node.stderr}"
 
     # 2. agent_id format validation & max_pending_agents / allowlist enforcement
     assert client.post("/api/human/move", json={"direction": "NORTH", "agent_id": "<script>"}).status_code == 400
@@ -1002,6 +1039,662 @@ def test_dashboard_security_and_edge_hardening() -> None:
     assert res_nan_sum.status_code == 200
     assert res_nan_sum.get_json()["meta"]["summary"] is None
     assert client.get("/api/replay/meta").status_code == 200
+
+
+def test_dashboard_v21_landmarks_and_dom_safety(tmp_path: Path) -> None:
+    server = DashboardServer()
+    client = server.create_app().test_client()
+    html = client.get("/").get_data(as_text=True)
+
+    # New v2.1 landmarks
+    for landmark in (
+        "agents-list",
+        "human-dock",
+        "replay-dock",
+        "replay-markers",
+        "event-ticker",
+        "id3-breadcrumb",
+        "btn-space-action",
+        "auction-progress-fill",
+        "mode-badge",
+        "requestAnimationFrame",
+    ):
+        assert landmark in html, f"Missing v2.1 landmark: {landmark}"
+
+    # Preserved legacy landmarks
+    for legacy in (
+        "Human Controls",
+        "Auction Order Book",
+        "ID3 Decision Tree Trace",
+        "Fog Focus",
+        "tree-viewport",
+        "tree-active-glow",
+        "arena-canvas",
+        "/api/human/move",
+        "/api/human/bid",
+        "/api/replay/load",
+        "/api/replay/meta",
+    ):
+        assert legacy in html, f"Missing preserved landmark: {legacy}"
+
+    # Zero unsafe DOM sinks
+    for forbidden in (".innerHTML", ".outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"):
+        assert forbidden not in html, f"Forbidden DOM/JS sink found: {forbidden}"
+
+    # Single attribute-free <script>...</script> passing node --check
+    scripts = re.findall(r"<script>(.*?)</script>", html, flags=re.DOTALL)
+    assert len(scripts) == 1
+    assert "<script " not in html
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "node binary required to syntax-check dashboard script"
+    js_path = tmp_path / "dashboard_v21.js"
+    js_path.write_text(scripts[0], encoding="utf-8")
+    res_node = subprocess.run(
+        [node_bin, "--check", str(js_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_node.returncode == 0, f"node --check failed: {res_node.stderr}"
+
+
+def test_dashboard_state_payload_and_replay_markers() -> None:
+    server = DashboardServer()
+    client = server.create_app().test_client()
+
+    init_state = client.get("/api/state").get_json()
+    assert init_state["human_mode"] is False
+    assert init_state["human_agents"] == []
+    assert init_state["replay_loaded"] is False
+
+    server.set_allowed_human_agents(["pacman_2", "pacman_0"])
+    human_state = client.get("/api/state").get_json()
+    assert human_state["human_mode"] is True
+    assert human_state["human_agents"] == ["pacman_0", "pacman_2"]
+
+    base = _sample_tick("markers_m1", turn=1)
+    # Frame 0: no auction, 3 lives each, no events
+    tick0 = TelemetryTick(
+        match_id="markers_m1",
+        turn=1,
+        total_money_supply=base.total_money_supply,
+        remaining_coins=base.remaining_coins,
+        agents=base.agents,
+        ghosts=base.ghosts,
+        auction_order_book=None,
+        events=(),
+    )
+    # Frame 1: auction event + order book
+    tick1 = TelemetryTick(
+        match_id="markers_m1",
+        turn=2,
+        total_money_supply=base.total_money_supply,
+        remaining_coins=base.remaining_coins,
+        agents=base.agents,
+        ghosts=base.ghosts,
+        auction_order_book=base.auction_order_book,
+        events=(
+            GameEvent(
+                event_type=EventType.AUCTION_OPENED,
+                turn=2,
+                message="Vickrey auction opened for POWER_PELLET",
+            ),
+        ),
+    )
+    # Frame 2: life loss via lives decrement (without explicit death event)
+    reduced_agent0 = AgentTelemetrySnapshot(
+        agent_id=base.agents[0].agent_id,
+        profile=base.agents[0].profile,
+        position=base.agents[0].position,
+        alive=True,
+        wallet=base.agents[0].wallet,
+        lives=base.agents[0].lives - 1,
+        turns_survived=base.agents[0].turns_survived + 1,
+        score=base.agents[0].score,
+        grace_shield_turns=3,
+        power_pellet_turns=0,
+        sonar_turns=0,
+        emp_turns=0,
+        move=base.agents[0].move,
+    )
+    tick2 = TelemetryTick(
+        match_id="markers_m1",
+        turn=3,
+        total_money_supply=base.total_money_supply,
+        remaining_coins=base.remaining_coins,
+        agents=(reduced_agent0, base.agents[1]),
+        ghosts=base.ghosts,
+        auction_order_book=None,
+        events=(),
+    )
+    # Frame 3: explicit AGENT_DIED event
+    tick3 = TelemetryTick(
+        match_id="markers_m1",
+        turn=4,
+        total_money_supply=base.total_money_supply,
+        remaining_coins=base.remaining_coins,
+        agents=(reduced_agent0, base.agents[1]),
+        ghosts=base.ghosts,
+        auction_order_book=None,
+        events=(
+            GameEvent(
+                event_type=EventType.AGENT_DIED,
+                turn=4,
+                agent_id="agent_1",
+                message="agent_1 caught by ghost",
+            ),
+        ),
+    )
+
+    jsonl_lines = "\n".join(dumps_contract(t) for t in (tick0, tick1, tick2, tick3))
+    res_load = client.post("/api/replay/load", json={"jsonl": jsonl_lines})
+    assert res_load.status_code == 200
+
+    state_after = client.get("/api/state").get_json()
+    assert state_after["replay_loaded"] is True
+
+    meta_resp = client.get("/api/replay/meta").get_json()
+    assert meta_resp["loaded"] is True
+    markers = meta_resp["markers"]
+    assert markers == [
+        {
+            "frame_index": 1,
+            "turn": 2,
+            "kind": "auction",
+            "label": "Vickrey auction opened for POWER_PELLET",
+        },
+        {
+            "frame_index": 2,
+            "turn": 3,
+            "kind": "life_loss",
+            "label": "T3 agent_0 life 3->2",
+        },
+        {
+            "frame_index": 3,
+            "turn": 4,
+            "kind": "life_loss",
+            "label": "agent_1 caught by ghost",
+        },
+    ]
+
+
+def test_dashboard_on_tick_latency_under_1ms() -> None:
+    server = DashboardServer()
+    server.set_tree_topologies({"agent_0": _sample_tree_payload(BehaviorProfile.PREDATOR)})
+    server.on_match_start("perf_m1", _sample_layout(), GameConfig())
+    tick = _sample_tick("perf_m1", turn=5)
+
+    for _ in range(10):
+        server.on_tick(tick)
+
+    n_ticks = 200
+    t0 = time.perf_counter()
+    for _ in range(n_ticks):
+        server.on_tick(tick)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    mean_ms = elapsed_ms / n_ticks
+    assert mean_ms < 1.0, f"on_tick() mean latency {mean_ms:.4f} ms exceeded 1.0 ms"
+
+
+def _build_58_node_tree_payload(agent_id: str, profile: BehaviorProfile) -> TreeVisualPayload:
+    # 1 root + 3 internal + 54 leaves = 58 nodes, 57 edges
+    nodes: list[TreeVisualNode] = [
+        TreeVisualNode(
+            node_id=0,
+            is_leaf=False,
+            depth=0,
+            samples=200,
+            entropy=0.95,
+            info_gain=0.41,
+            split_attribute="ghost_distance",
+            majority_class=DecisionClass.EXPLORE_ASTAR,
+            label="ghost_distance",
+            active=True,
+        ),
+        TreeVisualNode(
+            node_id=1,
+            is_leaf=False,
+            depth=1,
+            samples=80,
+            entropy=0.72,
+            info_gain=0.25,
+            split_attribute="wealth_tier",
+            majority_class=DecisionClass.AGGRESSIVE_BID,
+            label="wealth_tier",
+            parent_id=0,
+            edge_label="NEAR",
+            active=True,
+        ),
+        TreeVisualNode(
+            node_id=2,
+            is_leaf=False,
+            depth=1,
+            samples=70,
+            entropy=0.61,
+            info_gain=0.19,
+            split_attribute="life_status",
+            majority_class=DecisionClass.FLEE_MINIMAX,
+            label="life_status",
+            parent_id=0,
+            edge_label="CRITICAL",
+            active=False,
+        ),
+        TreeVisualNode(
+            node_id=3,
+            is_leaf=False,
+            depth=1,
+            samples=50,
+            entropy=0.51,
+            info_gain=0.15,
+            split_attribute="fog_uncertainty",
+            majority_class=DecisionClass.HUNT_POWER,
+            label="fog_uncertainty",
+            parent_id=0,
+            edge_label="SAFE",
+            active=False,
+        ),
+    ]
+    edges: list[TreeVisualEdge] = [
+        TreeVisualEdge(source_id=0, target_id=1, branch_label="NEAR", samples=80, active=True),
+        TreeVisualEdge(source_id=0, target_id=2, branch_label="CRITICAL", samples=70, active=False),
+        TreeVisualEdge(source_id=0, target_id=3, branch_label="SAFE", samples=50, active=False),
+    ]
+    branch_labels = ("RICH", "MEDIUM", "POOR")
+    for idx in range(54):
+        nid = 4 + idx
+        parent = 1 + (idx % 3)
+        blabel = branch_labels[idx // 18] if idx < 3 else f"b_{idx}"
+        if parent == 1 and idx == 0:
+            blabel = "RICH"
+        nodes.append(
+            TreeVisualNode(
+                node_id=nid,
+                is_leaf=True,
+                depth=2,
+                samples=5,
+                entropy=0.2,
+                split_attribute=None,
+                majority_class=DecisionClass.AGGRESSIVE_BID,
+                prediction=DecisionClass.AGGRESSIVE_BID,
+                label="AGGRESSIVE_BID",
+                parent_id=parent,
+                edge_label=blabel,
+                active=(nid == 4),
+            )
+        )
+        edges.append(
+            TreeVisualEdge(
+                source_id=parent,
+                target_id=nid,
+                branch_label=blabel,
+                samples=5,
+                active=(nid == 4),
+            )
+        )
+    assert len(nodes) == 58
+    assert len(edges) == 57
+    return TreeVisualPayload(
+        tree_id=f"tree_{agent_id}",
+        generation=1,
+        profile=profile,
+        nodes=tuple(nodes),
+        edges=tuple(edges),
+        active_node_ids=(0, 1, 4),
+        active_edge_keys=("0->1", "1->4"),
+        root_id=0,
+        predicted_class=DecisionClass.AGGRESSIVE_BID,
+        confidence=0.92,
+        agent_id=agent_id,
+        turn=1,
+    )
+
+
+def test_serialize_tick_fast_parity_with_to_json_dict() -> None:
+    base = _sample_tick("parity_m1", turn=12)
+    heatmap = BeliefHeatmap(
+        agent_id="agent_0",
+        ghost_probabilities={Position(1, 3): 0.7, Position(2, 3): 0.3},
+        rival_probabilities={Position(3, 1): 0.85},
+        entropy=0.64,
+        turn=12,
+    )
+    agent0 = AgentTelemetrySnapshot(
+        agent_id=base.agents[0].agent_id,
+        profile=base.agents[0].profile,
+        position=base.agents[0].position,
+        alive=base.agents[0].alive,
+        wallet=base.agents[0].wallet,
+        lives=base.agents[0].lives,
+        turns_survived=base.agents[0].turns_survived,
+        score=base.agents[0].score,
+        grace_shield_turns=base.agents[0].grace_shield_turns,
+        power_pellet_turns=base.agents[0].power_pellet_turns,
+        sonar_turns=base.agents[0].sonar_turns,
+        emp_turns=base.agents[0].emp_turns,
+        move=base.agents[0].move,
+        planned_path=base.agents[0].planned_path,
+        decision_class=base.agents[0].decision_class,
+        id3_trace=base.agents[0].id3_trace,
+        explored_count=base.agents[0].explored_count,
+        visible_tiles=base.agents[0].visible_tiles,
+        belief_heatmap=heatmap,
+    )
+    events = (
+        GameEvent(
+            event_type=EventType.AUCTION_CLEARED,
+            turn=12,
+            agent_id="agent_0",
+            message="Cleared POWER_PELLET",
+            metadata={"item_type": ItemType.POWER_PELLET, "price": 18.0},
+        ),
+        GameEvent(
+            event_type=EventType.TICK_COMPLETED,
+            turn=12,
+            message="Tick 12 done",
+        ),
+    )
+    tick = TelemetryTick(
+        match_id="parity_m1",
+        turn=12,
+        total_money_supply=base.total_money_supply,
+        remaining_coins=base.remaining_coins,
+        agents=(agent0, base.agents[1]),
+        ghosts=base.ghosts,
+        auction_order_book=base.auction_order_book,
+        events=events,
+    )
+
+    fast = _serialize_tick_fast(tick)
+    ref = to_json_dict(tick)
+
+    assert fast.keys() == ref.keys()
+    for a_fast, a_ref in zip(fast["agents"], ref["agents"], strict=True):
+        assert sorted((p["row"], p["col"]) for p in a_fast["visible_tiles"]) == sorted(
+            (p["row"], p["col"]) for p in a_ref["visible_tiles"]
+        )
+        a_fast_norm = {**a_fast, "visible_tiles": a_ref["visible_tiles"]}
+        assert a_fast_norm == a_ref
+
+    fast_norm = {**fast, "agents": ref["agents"]}
+    assert fast_norm == ref
+
+
+def test_dashboard_overflow_recursion_and_unlengthed_security() -> None:
+    server = DashboardServer(max_replay_bytes=16384)
+    app = server.create_app()
+    client = app.test_client()
+
+    # 1. OverflowError (10**400) safety on /api/control, /api/human/bid, and /api/replay/load
+    huge_int_str = str(10**400)
+    res_ctrl_overflow = client.post(
+        "/api/control",
+        data=f'{{"action": "speed", "value": {huge_int_str}}}',
+        content_type="application/json",
+    )
+    assert res_ctrl_overflow.status_code == 400
+
+    res_bid_overflow = client.post(
+        "/api/human/bid",
+        data=f'{{"amount": {huge_int_str}}}',
+        content_type="application/json",
+    )
+    assert res_bid_overflow.status_code == 400
+
+    tick_ok = dumps_contract(_sample_tick("sec_m1", turn=1))
+    hdr_overflow_cfg = (
+        f'{{"match_id": "sec_m1", "total_frames": 1, '
+        f'"config": {{"initial_wallet": {huge_int_str}}}}}'
+    )
+    res_rep_overflow = client.post(
+        "/api/replay/load",
+        json={"jsonl": f"{hdr_overflow_cfg}\n{tick_ok}"},
+    )
+    assert res_rep_overflow.status_code == 200
+    assert res_rep_overflow.get_json()["meta"]["config"] is None
+
+    # 2. RecursionError & bad scalar type safety in /api/replay/load and /api/control
+    deep_nested = "[" * 1500 + "1" + "]" * 1500
+    res_deep_ctrl = client.post(
+        "/api/control",
+        data=f'{{"action": "focus", "value": {deep_nested}}}',
+        content_type="application/json",
+    )
+    assert res_deep_ctrl.status_code == 400
+
+    bad_cfg_hdr = (
+        '{"match_id": "sec_m2", "total_frames": 1, '
+        '"config": {"num_agents": "four", "initial_wallet": ["nested"], "max_turns": true}}'
+    )
+    res_bad_cfg = client.post(
+        "/api/replay/load",
+        json={"jsonl": f"{bad_cfg_hdr}\n{tick_ok}"},
+    )
+    assert res_bad_cfg.status_code == 200
+    assert res_bad_cfg.get_json()["meta"]["config"] is None
+
+    res_deep_rep = client.post(
+        "/api/replay/load",
+        json={"jsonl": f"{deep_nested}\n{tick_ok}"},
+    )
+    assert res_deep_rep.status_code == 200
+
+    # 3. Un-lengthed (CONTENT_LENGTH absent) 20 KiB payload to POST /api/control -> 400
+    oversized_body = json.dumps({"action": "focus", "value": "x" * (20 * 1024)}).encode("utf-8")
+    assert len(oversized_body) > 20 * 1024
+    res_chunked = client.post(
+        "/api/control",
+        input_stream=io.BytesIO(oversized_body),
+        content_type="application/json",
+        environ_base={"CONTENT_LENGTH": ""},
+    )
+    assert res_chunked.status_code == 400
+
+
+def test_dashboard_4_agent_real_scale_on_tick_benchmark() -> None:
+    server = DashboardServer()
+    profiles = (
+        BehaviorProfile.PREDATOR,
+        BehaviorProfile.SPECULATOR,
+        BehaviorProfile.SURVIVOR,
+        BehaviorProfile.BALANCED,
+    )
+    topologies = {
+        f"pacman_{i}": _build_58_node_tree_payload(f"pacman_{i}", profiles[i])
+        for i in range(4)
+    }
+    server.set_tree_topologies(topologies)
+    server.on_match_start("bench_4p", _sample_layout(), GameConfig())
+
+    visible_90 = frozenset(Position(r, c) for r in range(9) for c in range(10))
+    ghost_probs = {Position(r, c): 0.01 for r in range(5) for c in range(9)}
+    rival_probs = {Position(r + 5, c): 0.01 for r in range(5) for c in range(9)}
+    agents = tuple(
+        AgentTelemetrySnapshot(
+            agent_id=f"pacman_{i}",
+            profile=profiles[i],
+            position=Position(1, 1 + i),
+            alive=True,
+            wallet=40.0 + i,
+            lives=3,
+            turns_survived=10,
+            score=70.0 + i,
+            grace_shield_turns=0,
+            power_pellet_turns=0,
+            sonar_turns=0,
+            emp_turns=0,
+            move=Direction.EAST,
+            planned_path=(Position(1, 1 + i), Position(1, 2 + i)),
+            decision_class=DecisionClass.AGGRESSIVE_BID,
+            id3_trace=_sample_trace(profiles[i]),
+            explored_count=90,
+            visible_tiles=visible_90,
+            belief_heatmap=BeliefHeatmap(
+                agent_id=f"pacman_{i}",
+                ghost_probabilities=ghost_probs,
+                rival_probabilities=rival_probs,
+                entropy=0.85,
+                turn=10,
+            ),
+        )
+        for i in range(4)
+    )
+    base = _sample_tick("bench_4p", turn=10)
+    tick = TelemetryTick(
+        match_id="bench_4p",
+        turn=10,
+        total_money_supply=166.0,
+        remaining_coins=12,
+        agents=agents,
+        ghosts=base.ghosts,
+        auction_order_book=base.auction_order_book,
+        events=(),
+    )
+
+    for _ in range(15):
+        server.on_tick(tick)
+
+    gc.collect()
+    gc_before = sum(s["collected"] for s in gc.get_stats())
+    n_ticks = 350
+    t0 = time.perf_counter()
+    for _ in range(n_ticks):
+        server.on_tick(tick)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    gc_after = sum(s["collected"] for s in gc.get_stats())
+
+    mean_ms = elapsed_ms / n_ticks
+    assert mean_ms < 1.0, f"4-agent on_tick() mean latency {mean_ms:.4f} ms exceeded 1.0 ms"
+    assert (gc_after - gc_before) == 0, f"Expected zero GC collections during on_tick loop, got {gc_after - gc_before}"
+
+    # Verify /api/trees materializes node/edge active flags accurately
+    trees = server.get_tree_topologies()
+    assert len(trees) == 4
+    assert trees["pacman_0"]["active_node_ids"] == [0, 2, 5]
+    assert any(n["node_id"] == 5 and n["active"] is True for n in trees["pacman_0"]["nodes"])
+    assert any(n["node_id"] == 1 and n["active"] is False for n in trees["pacman_0"]["nodes"])
+
+
+def test_dashboard_pass1_ux_landmarks_and_js_guards(tmp_path: Path) -> None:
+    server = DashboardServer()
+    html = server.create_app().test_client().get("/").get_data(as_text=True)
+
+    for expected in (
+        "ResizeObserver",
+        "resizeAndDrawCanvas",
+        "replayMarkersSig",
+        "--agent-sig",
+        "grid-template-rows: auto minmax(0, 1fr)",
+        "isContentEditable",
+        "e.ctrlKey || e.metaKey || e.altKey",
+    ):
+        assert expected in html, f"Missing expected Pass-1 fix landmark: {expected}"
+
+    # Zero inline event handler attributes in HTML markup
+    html_without_script = re.sub(r"<script>.*?</script>", "", html, flags=re.DOTALL)
+    assert re.search(r"\bon[a-z]+\s*=", html_without_script, flags=re.IGNORECASE) is None
+
+    scripts = re.findall(r"<script>(.*?)</script>", html, flags=re.DOTALL)
+    assert len(scripts) == 1
+    assert "<script " not in html
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        js_path = tmp_path / "dashboard_pass1.js"
+        js_path.write_text(scripts[0], encoding="utf-8")
+        res_node = subprocess.run(
+            [node_bin, "--check", str(js_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_node.returncode == 0, f"node --check failed: {res_node.stderr}"
+
+
+def test_dashboard_v22_editorial_theme_and_anti_cliche(tmp_path: Path) -> None:
+    server = DashboardServer()
+    html = server.create_app().test_client().get("/").get_data(as_text=True)
+
+    assert "Pacman Market Survival // Cyber-Arena v2.2" in html
+
+    # Warm Technical Paper default tokens
+    for token in (
+        "#F3EFE6",
+        "#FAF8F3",
+        "#E6E0D4",
+        "#1C1917",
+        "#E03C1F",
+        "#1D4ED8",
+        "#15803D",
+        "#B45309",
+        "#7F1D1D",
+        "rgba(28, 25, 23, 0.22)",
+    ):
+        assert token in html, f"Missing Warm Technical Paper token: {token}"
+
+    # Anodized Graphite theme toggle landmarks
+    for landmark in (
+        "data-theme",
+        "graphite",
+        "btn-theme-toggle",
+        "toggleTheme",
+        "theme-label",
+    ):
+        assert landmark in html, f"Missing dual-theme landmark: {landmark}"
+
+    # WCAG AA contrast & sight-cone visibility tokens
+    for aa_token in (
+        "--p0-text: #B42810;",
+        "--p3: #9A3412;",
+        "--status-ok: #116932;",
+        "--status-warn: #9A3412;",
+        "--agent-sig-text",
+        "getAgentTextColor",
+        "agentTextColors",
+        "treeHeaderActiveFg",
+        'treeHeaderActive: "#C22E14"',
+        'treeHeaderActiveFg: "#111317"',
+        "sightTickColor",
+        ".effect-bribe { color: var(--p3); border-color: var(--p3); }",
+        'style="color: var(--p3);">&#9679; Coin / Bribe',
+    ):
+        assert aa_token in html, f"Missing WCAG AA contrast token: {aa_token}"
+
+    # Zero banned legacy dark-neon clichés & SVG blur filters
+    html_lower = html.lower()
+    for banned in (
+        "#05080f",
+        "#070b12",
+        "#0d1422",
+        "#141e30",
+        "#00f5d4",
+        "#ff2e63",
+        "#39ff14",
+        "rgba(5, 8, 15",
+        "#0e182a",
+        "<filter",
+        "fegaussianblur",
+    ):
+        assert banned not in html_lower, f"Banned legacy cliché or blur filter found: {banned}"
+
+    # DOM/XSS safety & single attribute-free script passing node --check
+    for forbidden in (".innerHTML", ".outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"):
+        assert forbidden not in html, f"Forbidden DOM/JS sink found: {forbidden}"
+    html_without_script = re.sub(r"<script>.*?</script>", "", html, flags=re.DOTALL)
+    assert re.search(r"\bon[a-z]+\s*=", html_without_script, flags=re.IGNORECASE) is None
+
+    scripts = re.findall(r"<script>(.*?)</script>", html, flags=re.DOTALL)
+    assert len(scripts) == 1
+    assert "<script " not in html
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "node binary required to syntax-check dashboard script"
+    js_path = tmp_path / "dashboard_v22.js"
+    js_path.write_text(scripts[0], encoding="utf-8")
+    res_node = subprocess.run(
+        [node_bin, "--check", str(js_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_node.returncode == 0, f"node --check failed: {res_node.stderr}"
 
 
 def test_ast_import_isolation() -> None:

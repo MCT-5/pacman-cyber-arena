@@ -596,16 +596,72 @@ def _collect_layout(
     return max_depth
 
 
-def _assign_internal_x(node: ID3Node, x_coords: dict[int, float]) -> float:
-    if node.node_id in x_coords:
-        return x_coords[node.node_id]
-    child_xs = [
-        _assign_internal_x(child, x_coords)
-        for _, child in sorted(node.children.items())
-    ]
-    x_val = round((child_xs[0] + child_xs[-1]) / 2.0, 6)
-    x_coords[node.node_id] = x_val
-    return x_val
+def _shift_subtree_raw_x(
+    node: ID3Node,
+    delta: float,
+    raw_x: dict[int, float],
+) -> None:
+    """Shift all nodes in a subtree rightward by `delta` iteratively."""
+    if delta == 0.0:
+        return
+    stack: list[ID3Node] = [node]
+    while stack:
+        curr = stack.pop()
+        raw_x[curr.node_id] += delta
+        for child in curr.children.values():
+            stack.append(child)
+
+
+def _layout_subtree_contours(
+    node: ID3Node,
+    leaf_slots: Mapping[int, int],
+    raw_x: dict[int, float],
+) -> tuple[dict[int, float], dict[int, float]]:
+    """Assign Reingold-Tilford contour-separated raw X positions post-order."""
+    if node.is_leaf or not node.children:
+        x_val = float(leaf_slots[node.node_id])
+        raw_x[node.node_id] = x_val
+        return {node.depth: x_val}, {node.depth: x_val}
+
+    sorted_children = [child for _, child in sorted(node.children.items())]
+    combined_left: dict[int, float] = {}
+    combined_right: dict[int, float] = {}
+    child_xs: list[float] = []
+
+    for idx, child in enumerate(sorted_children):
+        child_left, child_right = _layout_subtree_contours(child, leaf_slots, raw_x)
+        if idx == 0:
+            combined_left = dict(child_left)
+            combined_right = dict(child_right)
+            child_xs.append(raw_x[child.node_id])
+            continue
+
+        shift = 0.0
+        for depth, left_x in child_left.items():
+            if depth in combined_right:
+                needed = (combined_right[depth] + 1.0) - left_x
+                if needed > shift:
+                    shift = needed
+
+        if shift > 0.0:
+            _shift_subtree_raw_x(child, shift, raw_x)
+            child_left = {d: x + shift for d, x in child_left.items()}
+            child_right = {d: x + shift for d, x in child_right.items()}
+
+        for depth, x_val in child_left.items():
+            if depth not in combined_left or x_val < combined_left[depth]:
+                combined_left[depth] = x_val
+        for depth, x_val in child_right.items():
+            if depth not in combined_right or x_val > combined_right[depth]:
+                combined_right[depth] = x_val
+
+        child_xs.append(raw_x[child.node_id])
+
+    parent_x = (child_xs[0] + child_xs[-1]) / 2.0
+    raw_x[node.node_id] = parent_x
+    combined_left[node.depth] = parent_x
+    combined_right[node.depth] = parent_x
+    return combined_left, combined_right
 
 
 def _format_visual_node_label(node: ID3Node) -> str:
@@ -641,14 +697,21 @@ def build_tree_visual_payload(
     nodes_by_id: dict[int, ID3Node] = {}
     max_depth = _collect_layout(root, leaves, nodes_by_id)
 
-    x_coords: dict[int, float] = {}
     num_leaves = len(leaves)
-    for idx, leaf in enumerate(leaves):
-        if num_leaves <= 1:
-            x_coords[leaf.node_id] = 0.5
-        else:
-            x_coords[leaf.node_id] = round(0.05 + 0.9 * (idx / (num_leaves - 1)), 6)
-    _assign_internal_x(root, x_coords)
+    leaf_slots = {leaf.node_id: idx for idx, leaf in enumerate(leaves)}
+    raw_x: dict[int, float] = {}
+    _layout_subtree_contours(root, leaf_slots, raw_x)
+
+    x_coords: dict[int, float] = {}
+    min_raw = min(raw_x.values())
+    max_raw = max(raw_x.values())
+    raw_span = max_raw - min_raw
+    if num_leaves <= 1 or len(nodes_by_id) <= 1 or raw_span <= 1e-12:
+        for nid in nodes_by_id:
+            x_coords[nid] = 0.5
+    else:
+        for nid, rx in raw_x.items():
+            x_coords[nid] = round(0.03 + 0.94 * ((rx - min_raw) / raw_span), 6)
 
     active_node_ids_list: list[int] = []
     active_node_id_set: set[int] = set()
